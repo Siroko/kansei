@@ -1,10 +1,11 @@
 # Neural fluid
 
-A pool of rippling water with metal, glass and clay bodies moving through it, lit only by a
-network. Kansei simulates the water and moves the bodies but draws no light: it renders what the
-network reads (positions, normals, surface ids, albedo, the water's surface, the light's place
-and size), and a U-Net trained on Cycles renders of random pools draws every light in the frame
-(direct light, shadows, caustics, reflections, refractions) in WGSL compute.
+A pool of rippling water in the middle of the Sponza atrium, with a glass Stanford dragon beside
+it and metal, ice, glass and clay pieces in and around it, lit only by a network. Kansei
+simulates the water and moves the bodies but draws no light: it renders what the network reads
+(positions, normals, surface ids, albedo, the water's surface, the sun's place and size), and a
+U-Net trained on Cycles renders of random scenes in the same atrium draws every light in the
+frame (sunlight, bounce light, shadows, caustics, reflections, refractions) in WGSL compute.
 
 The page toggles between the network's frame (**neural**), what Kansei rendered for it
 (**unlit input**) and, on a still, the **Cycles reference** of the same moment. The HUD shows the
@@ -20,23 +21,46 @@ RESULTS_PLACEHOLDER
    spread smoothly over its footprint) and by drops falling on it, reflected by the pool's walls.
    A pass writes the surface's vertices from the heights.
 2. **Two layers** (`src/world.rs`), each into a `GBuffer` of its own at the network's resolution:
-   the opaque scene (pool tiles, deck, bodies) and the water's surface alone. Their materials
-   write world position and surface id, normal and roughness, albedo: no light.
+   the opaque scene (the pool's mosaic, the basin's stone, Sponza, the bodies) and the water's
+   surface alone. Their materials write world position and surface id, normal and roughness,
+   albedo (the mosaic's and stone's patterns, Sponza's textures with the plants' alpha masks)
+   and glass's index of refraction: no light.
 3. **Packing** (`src/inputs.rs`): one compute pass turns the two layers and the height field into
-   36 input channels, normalised by the statistics the network was trained with: the opaque
-   point's position, normal, mask, surface (one-hot: tiles, deck, clay, metal, glass), albedo
-   and roughness; the water's mask and normal where the view ray meets it first, the ray's path
-   through the water, the water's depth over the opaque point and the height field's normal
-   there; the view direction; the direction and distance to the light from the opaque point and
-   from the water's surface, and the light's radius. All positions, directions and ids.
-4. **The network** (`src/unet.rs`): a five-level U-Net (widths 24, 32, 48, 64, 96; 515k
+   40 input channels, normalised by the statistics the network was trained with: the opaque
+   point's position, normal, surface (one-hot: tiles, stone, clay, metal, glass), albedo,
+   roughness and glass's index; the water's mask and normal where the view ray meets it first,
+   the ray's path through the water, the water's depth over the opaque point and the height
+   field's normal there; where the line from an underwater point to the sun meets the water, the
+   height field's height and normal there and the line's length under water; the view
+   direction; the direction and distance to the sun from the opaque point and from the water's
+   surface, and its radius. All positions, directions and ids: no light is computed.
+4. **The network** (`src/unet.rs`): a five-level U-Net (widths 24, 32, 48, 64, 96; 516k
    parameters, 7.7 GMAC at 512 × 288) in WGSL compute: 3 × 3 convolutions as 4 × 4 weight blocks
-   on vec4 channel groups, stride 2 down, bilinear upsampling and the skip concatenated up, a
-   1 × 1 head to log radiance. Its output is linear radiance at the network's resolution.
+   on vec4 channel groups (generated with every accumulator in a register), stride 2 down,
+   bilinear upsampling and the skip concatenated up, a 1 × 1 head to log radiance. Its output is
+   linear radiance at the network's resolution.
 5. **The view** (`src/view.rs`): upscaled to the screen, exposed, the fitted ACES curve, sRGB.
 
 The network runs at 288 rows (`?res=`), as many columns as the canvas's aspect needs; it was
 trained at 512 × 288.
+
+## The scene's assets
+
+- **Sponza** (Crytek's, as the Khronos glTF sample assets carry it in `Models/Sponza/glTF`) is
+  never in this repository: the page fetches it from the Khronos repository at load time (about
+  50 MB; `?sponza=<base URL>` points elsewhere, `?sponza=0` leaves it out), the native runner
+  reads it from a folder (`--sponza <dir>`). The Khronos copy lists the Cryengine Limited License
+  Agreement; Morgan McGuire's archive lists the same model under CC BY 3.0 (Frank Meinl, Crytek).
+  Kansei draws it as it is (262k triangles in 103 parts, 25 base colour textures).
+- **The dragon**: Kansei draws the low-poly the other examples load (Sketchfab's "Stanford
+  Dragon PBR" by hackmans, CC BY 4.0, 19,332 triangles, `assets/dragon_low.bin`); the reference
+  renders use the scan it was made from (Stanford 3D Scanning Repository, `dragon_vrip.ply`, 871k
+  triangles; Stanford's terms: free for research, not for commercial use without their
+  permission), fitted to the low-poly by `training/dragon.py` and kept out of the repository.
+  The low-poly's surface lies 0.17% of the dragon's length from the scan on average (0.5% at
+  the 99th percentile); thin horns, teeth and claws differ by up to 6%.
+- **The sky** of the reference renders: Poly Haven's `kloppenheim_06_puresky` (CC0), fetched on
+  the PC, never in the repository; the network learns it as part of the scene.
 
 ## Running it
 
@@ -47,37 +71,43 @@ Build with `wasm-pack build --target web --release` here, serve this folder, ope
 | `mode=neural\|unlit\|reference` | the view to start with |
 | `still=<name>` | start on a still (`www/stills/stills.json` lists them) |
 | `res=<rows>` | the network's rows (288 by default) |
-| `orbit=0` | no slow orbit before the first drag |
+| `sponza=<base URL>` | where Sponza's glTF is (the Khronos repository by default; `0` for none) |
+| `orbit=0` | no slow swing before the first drag |
 | `perf=1` | Kansei's performance overlay (or the backquote key) |
 
-Controls: drag to orbit, wheel or pinch to zoom (within the range the network was trained on).
+Controls: drag to orbit, wheel or pinch to zoom (within the range the network was trained on;
+the camera stays inside the nave).
 
-The native runner (`src/bin/native.rs`, `cargo run --release --bin native` here) opens the same
-scene in a window (`N`, `U`, `R` switch the view; the arrows step through the stills; `L`, live;
-space pauses) and has the training pipeline's and the measurements' modes: `--dump`,
-`--sequence`, `--eval`, `--bench` (see its header).
+The native runner (`src/bin/native.rs`, `cargo run --release --bin native -- --sponza <dir>`
+here) opens the same scene in a window (`N`, `U`, `R` switch the view; the arrows step through
+the stills; `L`, live; space pauses) and has the training pipeline's and the measurements'
+modes: `--dump`, `--sequence`, `--eval`, `--bench` (see its header).
 
 ## Training it
 
 Everything heavy ran on a Windows PC (RTX 5090): `training/pc/` has the scripts that drive it
 over ssh (`sync.sh`, `setup.ps1` for the Python environment, `launch.ps1` to start a step
-detached, `refs.ps1` for the renders, `cargo.cmd`).
+detached, `refs.ps1` for the renders, `evaluate.ps1`, `cargo.cmd`).
 
-1. `native --dump data/train --episodes 1200 --frames 6`: 1,200 random pools
-   (`Script::random`: up to two metal, two glass and four clay bodies of any shape, size and
-   motion, a light anywhere over the pool of radius 2 to 25 cm, from calm water to heavy rain),
-   each run for a few seconds, six frames a little apart from random cameras: 7,200 frames of
-   inputs, water heights and scene JSON. `native --sequence data/seq` writes the held-out test
-   sequence: the example's own scene (`Script::demo`), which training never sees.
+1. `native --dump data/train --episodes 1350 --frames 6 --sponza <dir>`: 1,350 random scenes in
+   the atrium (`Script::random`: up to four bodies in the water and two to nine round the basin,
+   on the floor or on stone plinths, each ice or glass, metal or clay, of any shape and size, a
+   Stanford dragon in 45% of them; the sun along the nave or overhead, sharp or soft; calm water
+   to heavy rain), each run for a few seconds, six frames a little apart from random cameras in
+   the nave: 8,100 frames of inputs, water heights and scene JSON. `native --sequence data/seq`
+   writes the held-out test sequence: the example's own scene (`Script::demo`), which training
+   never sees.
 2. `training/blender/render_refs.py` (Blender 5.1, Cycles): each frame rebuilt from its JSON and
    the meshes Kansei exported (the same triangles, camera and light; the Position pass agrees
-   with Kansei's to 0.7 mm median), rendered at 512 × 288. Water and glass cast shadow caustics
-   by manifold next event estimation (MNEE) onto every diffuse surface; without it the
+   with Kansei's to 0.7 mm median), rendered at 512 × 288 with high bounce limits (32 in all, 8
+   diffuse) so the sunlit floor and banners light the arcades. Water and glass cast shadow
+   caustics by manifold next event estimation (MNEE) onto every diffuse surface; without it the
    underwater floor would get no direct light. 256 samples with OIDN for the training set
    (within 49 to 54 dB PSNR of 1,024 samples), 2,048 for the test sequence.
-3. `training/train.py prepare`, then `train`: L1 on log(1 + radiance) plus half that on its image
-   gradients (the neural light experiment's arm B recipe), water, metal and glass pixels
-   weighted 2.5; AdamW, one-cycle, bf16.
+3. `training/train.py prepare` (frames whose mean displayed value is under 0.12 are left out:
+   a sun the scene blocks teaches nothing), then `train`: L1 on log(1 + radiance) plus half that
+   on its image gradients (the neural light experiment's arm B recipe), water, metal and glass
+   pixels weighted 2.5; AdamW, one-cycle, bf16.
 4. `training/export.py` writes `www/weights/neural_fluid.nfw`; `training/stills.py` the page's
    stills; `native --eval` and `training/evaluate.py` the scores below; `training/parity.py`
    checks the engine's network against PyTorch's on the same weights.
@@ -87,7 +117,7 @@ detached, `refs.ps1` for the renders, `cargo.cmd`).
 The weights file (`.nfw`: a JSON header, then half floats in PyTorch's layout) and the WGSL are
 engine-independent: `unet.rs`'s kernels and `inputs.rs`'s packing pass take only buffers and
 textures, and `view.rs`'s pass a few textures. A port needs the two layers drawn into the TS
-engine's GBuffers with the same outputs (`world.rs`'s two materials), the water simulation
-(`water.rs`'s WGSL as it is), and the CPU side of `unet.rs` (repacking the weights into 4 × 4
-blocks, the plan of dispatches); `training/parity.py` checks a port against PyTorch as it checks
-this one.
+engine's GBuffers with the same outputs (`world.rs`'s two materials and Sponza's textured
+parts), the water simulation (`water.rs`'s WGSL as it is), and the CPU side of `unet.rs`
+(repacking the weights into 4 × 4 blocks, the plan of dispatches); `training/parity.py` checks a
+port against PyTorch as it checks this one.
