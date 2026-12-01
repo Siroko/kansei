@@ -455,7 +455,26 @@ pub fn shape_mesh(shape: Shape) -> Geometry {
         }
         Shape::Chunk => faceted("NeuralFluid/Chunk", &chunk_triangles()),
         Shape::Knot => knot_mesh(),
+        Shape::Dragon => read_mesh("NeuralFluid/Dragon", DRAGON_LOW),
     }
+}
+
+/// The low-poly Stanford dragon (`training/dragon.py` wrote it from the Sketchfab model the other
+/// examples load), in `export_meshes`' format.
+const DRAGON_LOW: &[u8] = include_bytes!("../assets/dragon_low.bin");
+
+/// A mesh in `export_meshes`' format.
+fn read_mesh(label: &str, bytes: &[u8]) -> Geometry {
+    assert_eq!(&bytes[..4], b"NFM1");
+    let count = |k: usize| u32::from_le_bytes(bytes[4 + 4 * k..8 + 4 * k].try_into().unwrap()) as usize;
+    let (nv, ni) = (count(0), count(1));
+    let floats = |at: usize, n: usize| -> Vec<f32> { bytes[at..at + 4 * n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+    let positions = floats(12, 3 * nv);
+    let normals = floats(12 + 12 * nv, 3 * nv);
+    let indices = bytes[12 + 24 * nv..12 + 24 * nv + 4 * ni].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let p: Vec<[f32; 3]> = positions.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let n: Vec<[f32; 3]> = normals.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    mesh(label, &p, &n, indices)
 }
 
 fn shape_index(shape: Shape) -> usize {
@@ -463,8 +482,8 @@ fn shape_index(shape: Shape) -> usize {
 }
 
 /// Each unit mesh's volume and half extents (from its triangles), worked out once.
-fn shape_stats() -> &'static [(f32, [f32; 3]); 10] {
-    static STATS: OnceLock<[(f32, [f32; 3]); 10]> = OnceLock::new();
+fn shape_stats() -> &'static [(f32, [f32; 3]); 11] {
+    static STATS: OnceLock<[(f32, [f32; 3]); 11]> = OnceLock::new();
     STATS.get_or_init(|| {
         Shape::ALL.map(|s| {
             let g = shape_mesh(s);
@@ -662,6 +681,8 @@ mod tests {
         assert!((unit_volume(Shape::Sphere) - 4.18879).abs() < 0.01);
         assert!((unit_volume(Shape::Box) - 1.0).abs() < 1e-4);
         assert!(shape_extent(Shape::Crystal)[1] > 0.99 && shape_extent(Shape::Crystal)[1] < 1.01);
+        // the dragon's half height as the scene places it
+        assert!((shape_extent(Shape::Dragon)[1] - DRAGON_HALF_HEIGHT).abs() < 0.002, "{:?}", shape_extent(Shape::Dragon));
     }
 
     #[test]

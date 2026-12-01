@@ -98,13 +98,16 @@ pub enum Shape {
     Chunk,
     /// a (2, 3) torus knot, about 1.2 across
     Knot,
+    /// the Stanford dragon (the low-poly `assets/dragon_low.bin`; Cycles renders the scan), 2
+    /// long along x, 1.41 tall, centred on its bounding box
+    Dragon,
 }
 
 /// The torus's tube radius against its ring's.
 pub const TORUS_TUBE: f32 = 0.35;
 
 impl Shape {
-    pub const ALL: [Shape; 10] = [Shape::Sphere, Shape::Box, Shape::Torus, Shape::Cylinder, Shape::Capsule, Shape::Crystal, Shape::Cluster, Shape::Gem, Shape::Chunk, Shape::Knot];
+    pub const ALL: [Shape; 11] = [Shape::Sphere, Shape::Box, Shape::Torus, Shape::Cylinder, Shape::Capsule, Shape::Crystal, Shape::Cluster, Shape::Gem, Shape::Chunk, Shape::Knot, Shape::Dragon];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -118,6 +121,7 @@ impl Shape {
             Shape::Gem => "gem",
             Shape::Chunk => "chunk",
             Shape::Knot => "knot",
+            Shape::Dragon => "dragon",
         }
     }
 }
@@ -287,6 +291,9 @@ pub struct Script {
 /// The most bodies a scene has.
 pub const MAX_ACTORS: usize = 16;
 
+/// The unit dragon's half height (`world::shape_extent(Shape::Dragon)[1]`, rounded up a little).
+pub const DRAGON_HALF_HEIGHT: f32 = 0.705;
+
 fn body(shape: Shape, finish: Finish, color: [f32; 3], roughness: f32, ior: f32, scale: [f32; 3]) -> Body {
     Body { shape, finish, color, roughness, ior, position: [0.0; 3], rotation: [0.0; 3], scale }
 }
@@ -315,22 +322,26 @@ impl Script {
         Frame { time: t, view, light: self.light.at(t), bodies: self.bodies(t) }
     }
 
-    /// The example's scene. In the water: a chrome ball bobbing through the surface, a chunk of
-    /// ice drifting and turning on it, a gold ring riding it, a glass ball dipping in and out.
-    /// On the deck: a cluster of ice crystals and a polished torus knot on stone plinths, a
+    /// The example's scene. In the water: a polished gold Stanford dragon standing on the floor,
+    /// half out of the water; round it a chrome ball bobbing, a chunk of ice and two ice cubes
+    /// drifting, a copper ring riding the ripples, a glass ball dipping in and out. On the deck: a cluster of ice crystals and a polished torus knot on stone plinths, a
     /// frosted gem and a lone crystal by the coping, terracotta and pale clay forms. The key light
     /// circles slowly, low like an evening sun, so the shadows and caustics sweep round.
     pub fn demo() -> Self {
         let a = |body: Body, motion: Motion| Actor { body, motion };
         let still = Motion::still;
         let actors = vec![
-            a(body(Shape::Sphere, Finish::Metal, CHROME, 0.03, 1.5, [0.16; 3]), Motion { base: [0.3, 0.0, 0.05], amp: [0.55, 0.13, 0.4], freq: [0.31, 0.83, 0.47], phase: [0.0, 0.4, 1.2], rot0: [0.0; 3], spin: [0.0; 3] }),
-            a(body(Shape::Chunk, Finish::Glass, ICE.0, 0.03, ICE.1, [0.17, 0.13, 0.15]), Motion { base: [-0.45, 0.02, -0.1], amp: [0.35, 0.03, 0.35], freq: [0.23, 1.1, 0.29], phase: [2.0, 0.0, 0.3], rot0: [0.2, 0.0, 0.1], spin: [0.0, 0.3, 0.0] }),
-            a(body(Shape::Torus, Finish::Metal, GOLD, 0.1, 1.5, [0.12; 3]), Motion { base: [0.1, 0.01, 0.45], amp: [0.65, 0.02, 0.1], freq: [0.19, 1.3, 0.37], phase: [1.0, 0.0, 2.2], rot0: [0.12, 0.0, 0.0], spin: [0.0, 0.35, 0.0] }),
-            a(body(Shape::Sphere, Finish::Glass, GLASS.0, 0.0, GLASS.1, [0.11; 3]), Motion { base: [0.7, -0.08, -0.45], amp: [0.25, 0.2, 0.1], freq: [0.4, 0.6, 0.5], phase: [0.5, 2.0, 0.0], rot0: [0.0; 3], spin: [0.0; 3] }),
-            // two small ice cubes drifting on the surface
-            a(body(Shape::Box, Finish::Glass, ICE.0, 0.05, ICE.1, [0.09, 0.08, 0.09]), Motion { base: [-0.2, 0.01, 0.5], amp: [0.5, 0.012, 0.15], freq: [0.17, 1.4, 0.23], phase: [0.3, 0.0, 1.0], rot0: [0.1, 0.4, 0.05], spin: [0.0, -0.25, 0.0] }),
-            a(body(Shape::Box, Finish::Glass, ICE.0, 0.05, ICE.1, [0.07, 0.065, 0.075]), Motion { base: [0.6, 0.01, 0.2], amp: [0.35, 0.01, 0.3], freq: [0.21, 1.7, 0.19], phase: [2.4, 1.0, 0.2], rot0: [0.08, 1.1, -0.06], spin: [0.0, 0.3, 0.0] }),
+            // the centrepiece: a polished gold Stanford dragon standing on the pool's floor, its
+            // back and head out of the water
+            a(body(Shape::Dragon, Finish::Metal, GOLD, 0.08, 1.5, [0.5; 3]), still([-0.15, POOL_FLOOR + 0.5 * DRAGON_HALF_HEIGHT, 0.0], [0.0, 0.35, 0.0])),
+            // round it on the water: a chrome ball, a chunk of ice, a copper ring, a glass ball
+            // dipping in and out, two ice cubes
+            a(body(Shape::Sphere, Finish::Metal, CHROME, 0.03, 1.5, [0.13; 3]), Motion { base: [0.0, 0.0, 0.6], amp: [0.75, 0.1, 0.05], freq: [0.23, 0.83, 0.47], phase: [0.0, 0.4, 1.2], rot0: [0.0; 3], spin: [0.0; 3] }),
+            a(body(Shape::Chunk, Finish::Glass, ICE.0, 0.03, ICE.1, [0.15, 0.11, 0.13]), Motion { base: [0.1, 0.02, -0.6], amp: [0.7, 0.03, 0.04], freq: [0.19, 1.1, 0.29], phase: [2.0, 0.0, 0.3], rot0: [0.2, 0.0, 0.1], spin: [0.0, 0.3, 0.0] }),
+            a(body(Shape::Torus, Finish::Metal, COPPER, 0.1, 1.5, [0.1; 3]), Motion { base: [0.88, 0.01, -0.05], amp: [0.08, 0.02, 0.3], freq: [0.31, 1.3, 0.27], phase: [1.0, 0.0, 2.2], rot0: [0.12, 0.0, 0.0], spin: [0.0, 0.35, 0.0] }),
+            a(body(Shape::Sphere, Finish::Glass, GLASS.0, 0.0, GLASS.1, [0.1; 3]), Motion { base: [-0.95, -0.05, -0.35], amp: [0.1, 0.18, 0.2], freq: [0.4, 0.6, 0.5], phase: [0.5, 2.0, 0.0], rot0: [0.0; 3], spin: [0.0; 3] }),
+            a(body(Shape::Box, Finish::Glass, ICE.0, 0.05, ICE.1, [0.09, 0.08, 0.09]), Motion { base: [-0.6, 0.01, 0.55], amp: [0.4, 0.012, 0.12], freq: [0.17, 1.4, 0.23], phase: [0.3, 0.0, 1.0], rot0: [0.1, 0.4, 0.05], spin: [0.0, -0.25, 0.0] }),
+            a(body(Shape::Box, Finish::Glass, ICE.0, 0.05, ICE.1, [0.07, 0.065, 0.075]), Motion { base: [0.65, 0.01, 0.45], amp: [0.25, 0.01, 0.2], freq: [0.21, 1.7, 0.19], phase: [2.4, 1.0, 0.2], rot0: [0.08, 1.1, -0.06], spin: [0.0, 0.3, 0.0] }),
             // the deck, by the +x end: a plinth with an ice cluster on it
             a(body(Shape::Box, Finish::Stone, PLINTH, 0.0, 1.5, [0.5, 0.45, 0.5]), still([1.95, DECK_HEIGHT + 0.225, -0.55], [0.0, 0.3, 0.0])),
             a(body(Shape::Cluster, Finish::Glass, ICE.0, 0.02, ICE.1, [0.26; 3]), Motion { base: [1.95, DECK_HEIGHT + 0.45 + 0.26, -0.55], amp: [0.0; 3], freq: [0.0; 3], phase: [0.0; 3], rot0: [0.0, 0.0, 0.0], spin: [0.0, 0.12, 0.0] }),
@@ -349,12 +360,45 @@ impl Script {
         Self { actors, light, drops: 16.0, drop_strength: 0.7 }
     }
 
+    /// A Stanford dragon for a random scene: polished metal, ice or glass, or clay; standing on
+    /// the pool's floor (its back out of the water or all under it) or on the deck by the pool.
+    fn random_dragon(rng: &mut Rng) -> Actor {
+        let (finish, color, roughness, ior) = match rng.weighted(&[0.5, 0.3, 0.2]) {
+            0 => (Finish::Metal, [GOLD, CHROME, COPPER, [0.75, 0.76, 0.78]][rng.below(4)], rng.range(0.03, 0.2), 1.5),
+            1 => {
+                let (tint, ior) = if rng.chance(0.6) { ICE } else { GLASS };
+                (Finish::Glass, tint, if rng.chance(0.3) { rng.range(0.05, 0.15) } else { rng.range(0.0, 0.03) }, ior)
+            }
+            _ => (Finish::Clay, [TERRACOTTA, [0.78, 0.74, 0.68], [0.3, 0.32, 0.36]][rng.below(3)], 1.0, 1.5),
+        };
+        let yaw = rng.range(0.0, std::f32::consts::TAU);
+        let (scale, at) = if rng.chance(0.4) {
+            let s = rng.range(0.3, 0.55);
+            (s, [rng.range(-0.3, 0.3), POOL_FLOOR + DRAGON_HALF_HEIGHT * s, rng.range(-0.15, 0.15)])
+        } else {
+            let s = rng.range(0.2, 0.45);
+            let edge = [POOL_HALF[0] + COPING_WIDTH + s + 0.1, POOL_HALF[1] + COPING_WIDTH + s + 0.1];
+            let (x, z) = match rng.below(4) {
+                0 => (edge[0] + rng.range(0.0, 0.8), rng.range(-1.0, 1.0)),
+                1 => (-edge[0] - rng.range(0.0, 0.8), rng.range(-1.0, 1.0)),
+                2 => (rng.range(-1.5, 1.5), edge[1] + rng.range(0.0, 0.8)),
+                _ => (rng.range(-1.5, 1.5), -edge[1] - rng.range(0.0, 0.8)),
+            };
+            (s, [x, DECK_HEIGHT + DRAGON_HALF_HEIGHT * s, z])
+        };
+        let spin = if rng.chance(0.3) { rng.range(-0.3, 0.3) } else { 0.0 };
+        Actor { body: body(Shape::Dragon, finish, color, roughness, ior, [scale; 3]), motion: Motion { spin: [0.0, spin, 0.0], ..Motion::still(at, [0.0, yaw, 0.0]) } }
+    }
+
     /// A random scene around the demo's look for the training data: zero to four bodies in the
     /// water (floating, bobbing, sinking or resting on its floor), one to eight on the deck (on
     /// it, on stone plinths or over it), each ice or glass, metal or clay, of any shape and size;
     /// the key light anywhere round the scene, low or high, near or far, sharp or soft.
     pub fn random(rng: &mut Rng) -> Self {
         let mut actors = Vec::new();
+        if rng.chance(0.45) {
+            actors.push(Self::random_dragon(rng));
+        }
         let in_pool = rng.weighted(&[0.1, 0.25, 0.3, 0.2, 0.15]);
         let on_deck = 2 + rng.below(8);
         for k in 0..in_pool + on_deck {

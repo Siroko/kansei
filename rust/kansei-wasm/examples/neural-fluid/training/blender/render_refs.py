@@ -38,7 +38,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..'))
 from nf import constants as K  # noqa: E402
 
-SHAPES = ('sphere', 'box', 'torus', 'cylinder', 'capsule', 'crystal', 'cluster', 'gem', 'chunk', 'knot')
+SHAPES = ('sphere', 'box', 'torus', 'cylinder', 'capsule', 'crystal', 'cluster', 'gem', 'chunk', 'knot', 'dragon')
 
 
 def args():
@@ -395,6 +395,13 @@ def setup(a, first):
     pieces = (('pool', mosaic_material()), ('coping', diffuse_material('Coping', K.COPING_COLOR)), ('deck', paver_material()),
               ('wall', diffuse_material('Wall', K.WALL_COLOR)), ('ground', diffuse_material('Ground', K.GROUND_COLOR)))
     meshes = {name: read_mesh(os.path.join(a.data, 'meshes', f'{name}.bin')) for name in SHAPES + ('water',) + tuple(p[0] for p in pieces)}
+    # the dragon: Kansei draws the low-poly, Cycles the scan it was made from (training/dragon.py)
+    low_dragon = meshes['dragon']
+    high = os.path.join(assets, 'dragon_high.bin')
+    if os.path.exists(high):
+        meshes['dragon'] = read_mesh(high)
+    else:
+        print('no dragon_high.bin: rendering the low-poly dragon', flush=True)
     for name, material in pieces:
         ob = link(name.title(), make_mesh(name, *meshes[name]), root)
         ob.data.materials.append(material)
@@ -418,12 +425,34 @@ def setup(a, first):
     light.parent = root
     light.visible_camera = False
     water_mat = glass_material('Water', K.WATER_TINT, K.WATER_IOR)
-    return dict(root=root, shapes=shapes, cam=cam, light=light, water_mat=water_mat, water_tris=meshes['water'][2])
+    from mathutils.bvhtree import BVHTree
+    dragon_bvh = BVHTree.FromPolygons([tuple(v) for v in low_dragon[0]], [tuple(t) for t in low_dragon[2]])
+    return dict(root=root, shapes=shapes, cam=cam, light=light, water_mat=water_mat, water_tris=meshes['water'][2], dragon_bvh=dragon_bvh)
 
 
-def inside(shape, local):
+def inside_mesh(bvh, local, extent):
+    """Points inside a closed mesh: the rays along +x from them cross it an odd number of times
+    (only points in its bounds are cast)."""
+    from mathutils import Vector
+    out = np.zeros(len(local), bool)
+    near = np.all(np.abs(local) <= extent, axis=1)
+    for k in np.nonzero(near)[0]:
+        o, hits = Vector(local[k]), 0
+        while hits < 64:
+            hit = bvh.ray_cast(o, Vector((1.0, 0.0, 0.0)))
+            if hit[0] is None:
+                break
+            hits += 1
+            o = hit[0] + Vector((1e-5, 0.0, 0.0))
+        out[k] = hits % 2 == 1
+    return out
+
+
+def inside(shape, local, ctx=None):
     """Points (n, 3) in a unit shape's local space: inside it?"""
     x, y, z = local[:, 0], local[:, 1], local[:, 2]
+    if shape == 'dragon' and ctx is not None:
+        return inside_mesh(ctx['dragon_bvh'], local, np.array([1.0, 0.71, 0.45]))
     if shape == 'sphere':
         return x * x + y * y + z * z < 1.0
     if shape == 'box':
@@ -443,7 +472,7 @@ def inside(shape, local):
     return np.zeros(len(local), bool)
 
 
-def water_surface(rec, heights, tris, bodies):
+def water_surface(rec, heights, tris, bodies, ctx=None):
     nx, nz = rec['grid']
     hx, hz = rec['pool_half']
     h = heights.reshape(nz, nx)
@@ -468,7 +497,7 @@ def water_surface(rec, heights, tris, bodies):
         m = np.array(b['matrix']).reshape(4, 4).T
         inv = np.linalg.inv(m)
         local = (inv[:3, :3] @ pos.T).T + inv[:3, 3]
-        ins = inside(b['shape'], local)
+        ins = inside(b['shape'], local, ctx)
         keep &= ~ins[tris].any(1)
     return pos, nor, tris[keep]
 
@@ -498,7 +527,7 @@ def render_frame(a, ctx, rec, frames_dir, out_path):
         made_mats.append(mat)
         body_matrices.append(dict(shape=b['shape'], finish=b['finish'], matrix=from_scene.T.ravel().tolist()))
     heights = np.fromfile(os.path.join(frames_dir, rec['name'] + '.h.f32'), np.float32)
-    pos, nor, tris = water_surface(rec, heights, ctx['water_tris'], body_matrices)
+    pos, nor, tris = water_surface(rec, heights, ctx['water_tris'], body_matrices, ctx)
     wme = make_mesh('water', pos, nor, tris)
     wme.materials.append(ctx['water_mat'])
     water = link('Water', wme, ctx['root'])
