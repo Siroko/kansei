@@ -76,7 +76,10 @@ Build with `wasm-pack build --target web --release` here, serve this folder, ope
 | `perf=1` | Kansei's performance overlay (or the backquote key) |
 
 Controls: drag to orbit, wheel or pinch to zoom (within the range the network was trained on;
-the camera stays inside the nave).
+the camera stays inside the nave). Moving the pointer across the water (Kansei's `MouseVectors`)
+drags a fingertip through it (`water::Finger`: a sphere that pushes the water as the bodies do,
+dipped in while the pointer moves over the pool, wading after it at up to 1.2 m/s, lifted out
+when the pointer rests or leaves).
 
 The native runner (`src/bin/native.rs`, `cargo run --release --bin native -- --sponza <dir>`
 here) opens the same scene in a window (`N`, `U`, `R` switch the view; the arrows step through

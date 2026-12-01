@@ -225,6 +225,22 @@ impl View {
     pub fn camera_matrix(&self) -> Mat4 {
         Mat4::look_at_rh(Vec3::from(self.position), Vec3::from(self.target), Vec3::Y).inverse()
     }
+
+    /// Where the ray through `ndc` (x right, y up, -1 to 1) of a view `aspect` wide meets the
+    /// still water, if inside the pool more than `margin` from its walls: (x, z).
+    pub fn water_point(&self, ndc: [f32; 2], aspect: f32, margin: f32) -> Option<[f32; 2]> {
+        let eye = Vec3::from(self.position);
+        let forward = (Vec3::from(self.target) - eye).normalize();
+        let right = forward.cross(Vec3::Y).normalize();
+        let up = right.cross(forward);
+        let t = (FOV_Y.to_radians() * 0.5).tan();
+        let ray = (forward + right * (ndc[0] * t * aspect) + up * (ndc[1] * t)).normalize();
+        if ray.y >= -1e-4 {
+            return None;
+        }
+        let hit = eye + ray * (-eye.y / ray.y);
+        (hit.x.abs() <= POOL_HALF[0] - margin && hit.z.abs() <= POOL_HALF[1] - margin).then_some([hit.x, hit.z])
+    }
 }
 
 /// One moment: what the inputs are rendered from and Cycles renders.
@@ -611,6 +627,17 @@ impl Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn water_point_is_where_the_view_looks() {
+        let view = View { position: [3.0, 1.5, 0.4], target: [0.2, 0.0, -0.3] };
+        let p = view.water_point([0.0, 0.0], 1.6, 0.0).expect("the centre ray meets the water");
+        assert!((p[0] - 0.2).abs() < 1e-5 && (p[1] + 0.3).abs() < 1e-5, "{p:?}");
+        // a ray toward the top of the screen, past the horizon, meets nothing
+        assert!(View { position: [3.0, 0.3, 0.0], target: [0.0, 0.3, 0.0] }.water_point([0.0, 0.5], 1.6, 0.0).is_none());
+        // the walls' margin
+        assert!(View { position: [1.15, 1.0, 0.0], target: [1.15, 0.0, 0.01] }.water_point([0.0, 0.0], 1.6, 0.1).is_none());
+    }
 
     #[test]
     fn body_matrix_matches_object3d_order() {

@@ -5,10 +5,13 @@
 //! default, its width following the canvas), `?still=<name>`, `?orbit=0` (no slow orbit),
 //! `?sponza=<base URL>` (where Sponza's glTF is; the Khronos repository by default; `0` for none),
 //! `?perf=1` (Kansei's performance overlay).
+//!
+//! Dragging turns the camera; moving the pointer across the water (Kansei's `MouseVectors`) drags
+//! a fingertip through it (`water::Finger`).
 
 use std::cell::RefCell;
 
-use kansei_core::controls::CameraControls;
+use kansei_core::controls::{CameraControls, MouseVectors};
 use kansei_core::math::{Vec3, Vec4};
 use kansei_core::renderers::RendererConfig;
 use kansei_wasm::{fetch_bytes, flag, param, param_or, set_text, Canvas};
@@ -18,6 +21,7 @@ use crate::scene::{View, DISTANCE, ELEVATION, NET_HEIGHT, ORBIT_TARGET};
 use crate::sponza::{Sponza, SPONZA_URL};
 use crate::unet::Network;
 use crate::view::Mode;
+use crate::water::{Finger, FINGER_RADIUS};
 use crate::{NeuralFluid, Still};
 
 enum Command {
@@ -127,6 +131,10 @@ pub async fn start(canvas_id: &str) -> Result<(), JsValue> {
     // (the controls' azimuth runs from +z toward +x: this looks along the nave from its +x end)
     controls.set_azimuth(std::f32::consts::FRAC_PI_2);
     let mut orbit = flag("orbit", true);
+    let mut mouse = MouseVectors::from_canvas(canvas.element());
+    let mut finger = Finger::default();
+    // seconds since the pointer last turned the camera (no stirring while it does)
+    let mut since_turned = f32::INFINITY;
     renderer.set_profiling(true);
     let (mut frames, mut since, mut gpu) = (0u32, 0.0f64, None::<(f64, f64)>);
 
@@ -144,8 +152,11 @@ pub async fn start(canvas_id: &str) -> Result<(), JsValue> {
             }
         }
         // the camera: dragged (which stops the slow orbit) within the range the network saw
+        let dt = frame.dt.min(1.0 / 20.0) as f32;
+        since_turned += dt;
         if controls.is_dirty() {
             orbit = false;
+            since_turned = 0.0;
         }
         if orbit {
             // a slow swing from side to side, from the nave's +x end
@@ -160,7 +171,15 @@ pub async fn start(canvas_id: &str) -> Result<(), JsValue> {
         }
         .in_nave();
 
-        app.advance(&renderer, frame.dt.min(1.0 / 20.0));
+        // the fingertip: where the pointer meets the water (y down in MouseVectors' NDC)
+        mouse.update(dt);
+        let (nw, nh) = app.size();
+        let ndc = [mouse.position.x, -mouse.position.y];
+        let target = (since_turned > 0.3 && app.still().is_none()).then(|| view.water_point(ndc, nw as f32 / nh as f32, FINGER_RADIUS + 0.02)).flatten();
+        finger.follow(target, mouse.strength > 1e-4, dt);
+        app.lab.water.finger = finger.sphere;
+
+        app.advance(&renderer, dt);
         let Some(surface) = renderer.acquire_surface_texture() else { return };
         let out = surface.texture.create_view(&Default::default());
         app.render(&mut renderer, view, &out);

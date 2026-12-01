@@ -3,7 +3,8 @@
 //! pushed by the bodies: as a body's sphere of equal volume (`Body::displacement_sphere`) goes
 //! deeper under the still water, the surface over it drops by the volume it displaced, spread
 //! smoothly over its footprint, and rises as it comes out (after Evan Wallace's WebGL Water). Drops push it down here and
-//! there. The pool's walls reflect the waves.
+//! there. The pool's walls reflect the waves. On the page, a fingertip the pointer drags through
+//! the water (`Finger`) pushes it as a body does.
 //!
 //! It steps at a fixed 240 Hz, at most `MAX_SUBSTEPS` steps a frame, all in one submit: each
 //! step's parameters have a slot of their own in one uniform buffer (dynamic offsets), since
@@ -49,6 +50,9 @@ struct StepParams {
     coupling: f32,
     max_height: f32,
     _pad: [f32; 2],
+    /// The finger's sphere at the step's start, then at its end (radius 0: none).
+    finger_before: [f32; 4],
+    finger_after: [f32; 4],
     /// The bodies' spheres (centre, radius) at the step's start, then at its end.
     old: [[f32; 4]; MAX_BODIES],
     new: [[f32; 4]; MAX_BODIES],
@@ -71,6 +75,8 @@ struct Step {
     coupling: f32,
     max_height: f32,
     pad: vec2f,
+    finger_before: vec4f,
+    finger_after: vec4f,
     before: array<vec4f, 16>,
     after: array<vec4f, 16>,
     drop: array<vec4f, 4>,
@@ -144,6 +150,7 @@ fn height_main(@builtin(global_invocation_id) id: vec3u) {
     for (var b = 0u; b < params.bodies; b++) {
         moved += displaced(params.before[b], p) - displaced(params.after[b], p);
     }
+    moved += displaced(params.finger_before, p) - displaced(params.finger_after, p);
     let h = h_in[k] + velocity[k] * params.dt + params.diffusion * laplacian(i, j) * params.dt + params.coupling * moved;
     h_out[k] = clamp(h, -params.max_height, params.max_height);
 }
@@ -190,6 +197,10 @@ pub struct Water {
     pub time: f32,
     spheres: Vec<[f32; 4]>,
     rng: Rng,
+    /// Where the next `advance` takes the finger's sphere (radius 0: no finger), from where the
+    /// last one left it.
+    pub finger: [f32; 4],
+    finger_at: [f32; 4],
 }
 
 fn cells() -> u64 {
@@ -264,6 +275,8 @@ impl Water {
             time: 0.0,
             spheres: Vec::new(),
             rng: Rng::new(17),
+            finger: [0.0; 4],
+            finger_at: [0.0; 4],
         }
     }
 
@@ -286,6 +299,7 @@ impl Water {
         self.time = time;
         self.spheres = spheres(bodies);
         self.rng = Rng::new(seed);
+        self.finger_at = self.finger;
     }
 
     /// Heights given whole (a still frame's), at rest.
@@ -294,7 +308,7 @@ impl Water {
         queue.write_buffer(&self.velocity, 0, &vec![0u8; (cells() * 4) as usize]);
     }
 
-    fn params(&self, dt: f32, old: &[[f32; 4]], new: &[[f32; 4]], drops: &[[f32; 4]]) -> StepParams {
+    fn params(&self, dt: f32, old: &[[f32; 4]], new: &[[f32; 4]], drops: &[[f32; 4]], finger: [[f32; 4]; 2]) -> StepParams {
         let mut p = StepParams {
             dims: GRID,
             bodies: old.len().min(MAX_BODIES) as u32,
@@ -309,6 +323,8 @@ impl Water {
             coupling: COUPLING,
             max_height: MAX_HEIGHT,
             _pad: [0.0; 2],
+            finger_before: finger[0],
+            finger_after: finger[1],
             old: [[0.0; 4]; MAX_BODIES],
             new: [[0.0; 4]; MAX_BODIES],
             drop: [[0.0; 4]; MAX_DROPS],
@@ -326,11 +342,17 @@ impl Water {
     }
 
     /// Advance by `dt` (at most `MAX_SUBSTEPS` steps; the rest is dropped), the bodies moving as
-    /// `script` moves them, and write the surface's vertices. Returns the steps taken.
+    /// `script` moves them and the finger from where it was to `finger`, and write the surface's
+    /// vertices. Returns the steps taken.
     pub fn advance(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, script: &Script, dt: f32) -> usize {
         let steps = ((dt / STEP).round() as usize).min(MAX_SUBSTEPS);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("NeuralFluid/Water") });
         let groups = GRID.map(|n| n.div_ceil(16));
+        let (from, to) = (self.finger_at, self.finger);
+        let finger = |k: usize| -> [f32; 4] {
+            let a = k as f32 / steps.max(1) as f32;
+            std::array::from_fn(|i| from[i] + (to[i] - from[i]) * a)
+        };
         for s in 0..steps {
             let t = self.time + STEP;
             let new = spheres(&script.bodies(t));
@@ -341,7 +363,7 @@ impl Water {
                 let z = self.rng.range(-POOL_HALF[1], POOL_HALF[1]);
                 drops.push([x, z, self.rng.range(0.012, 0.025), script.drop_strength * self.rng.range(0.5, 1.0)]);
             }
-            queue.write_buffer(&self.params, SLOT * s as u64, bytemuck::bytes_of(&self.params(STEP, &old, &new, &drops)));
+            queue.write_buffer(&self.params, SLOT * s as u64, bytemuck::bytes_of(&self.params(STEP, &old, &new, &drops, [finger(s), finger(s + 1)])));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("NeuralFluid/WaterStep"), timestamp_writes: None });
             pass.set_bind_group(0, &self.groups[self.current], &[(SLOT * s as u64) as u32]);
             pass.set_pipeline(&self.velocity_pipeline);
@@ -355,6 +377,8 @@ impl Water {
         }
         if steps == 0 {
             self.spheres = spheres(&script.bodies(self.time));
+        } else {
+            self.finger_at = to;
         }
         self.encode_vertices(queue, &mut encoder);
         queue.submit(Some(encoder.finish()));
@@ -370,12 +394,60 @@ impl Water {
 
     fn encode_vertices(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
         let slot = SLOT * MAX_SUBSTEPS as u64;
-        queue.write_buffer(&self.params, slot, bytemuck::bytes_of(&self.params(STEP, &[], &[], &[])));
+        queue.write_buffer(&self.params, slot, bytemuck::bytes_of(&self.params(STEP, &[], &[], &[], [[0.0; 4]; 2])));
         let groups = GRID.map(|n| n.div_ceil(16));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("NeuralFluid/WaterVertices"), timestamp_writes: None });
         pass.set_bind_group(0, &self.groups[self.current], &[slot as u32]);
         pass.set_pipeline(&self.vertices_pipeline);
         pass.dispatch_workgroups(groups[0], groups[1], 1);
+    }
+}
+
+/// The finger's radius (m), its centre's height in the water and lifted out (where it pushes
+/// nothing), how fast it wades across (m/s) and dips in and out (m/s), and how long the pointer
+/// may rest before it lifts out (s).
+pub const FINGER_RADIUS: f32 = 0.05;
+const FINGER_DEPTH: f32 = -0.035;
+const FINGER_LIFTED: f32 = 0.2;
+const FINGER_SPEED: f32 = 1.2;
+const FINGER_DIP: f32 = 0.5;
+const FINGER_REST: f32 = 0.6;
+
+/// A fingertip the pointer drags through the water (`Water::finger`): dipped in while the pointer
+/// moves over the pool, wading after it no faster than `FINGER_SPEED` (a flick leaves a wake,
+/// not a jump), lifted out when the pointer leaves the pool or rests.
+pub struct Finger {
+    pub sphere: [f32; 4],
+    rest: f32,
+}
+
+impl Default for Finger {
+    fn default() -> Self {
+        Self { sphere: [0.0, FINGER_LIFTED, 0.0, FINGER_RADIUS], rest: f32::INFINITY }
+    }
+}
+
+impl Finger {
+    /// Follow the pointer's point on the still water (`None`: off the pool, or the pointer busy
+    /// turning the camera) for `dt`; `moved`: the pointer moved this frame.
+    pub fn follow(&mut self, target: Option<[f32; 2]>, moved: bool, dt: f32) {
+        self.rest = if moved { 0.0 } else { self.rest + dt };
+        let s = &mut self.sphere;
+        let lifted = s[1] >= FINGER_LIFTED - 1e-4;
+        if let Some([x, z]) = target {
+            let (dx, dz) = (x - s[0], z - s[2]);
+            let d = (dx * dx + dz * dz).sqrt();
+            if lifted {
+                (s[0], s[2]) = (x, z);
+            } else if d > 0.0 {
+                let k = (FINGER_SPEED * dt / d).min(1.0);
+                s[0] += dx * k;
+                s[2] += dz * k;
+            }
+        }
+        let goal = if target.is_some() && self.rest < FINGER_REST { FINGER_DEPTH } else { FINGER_LIFTED };
+        let step = FINGER_DIP * dt;
+        s[1] = if goal < s[1] { (s[1] - step).max(goal) } else { (s[1] + step).min(goal) };
     }
 }
 
@@ -398,9 +470,27 @@ mod tests {
     }
 
     #[test]
+    fn finger_dips_in_wades_and_lifts_out() {
+        use super::*;
+        let mut f = Finger::default();
+        f.follow(Some([0.3, 0.1]), true, 1.0 / 60.0);
+        assert_eq!((f.sphere[0], f.sphere[2]), (0.3, 0.1), "lifted out, it goes straight to the pointer");
+        for _ in 0..60 {
+            f.follow(Some([0.3, 0.1]), true, 1.0 / 60.0);
+        }
+        assert_eq!(f.sphere[1], FINGER_DEPTH);
+        f.follow(Some([1.0, 0.1]), true, 1.0 / 60.0);
+        assert!((f.sphere[0] - (0.3 + FINGER_SPEED / 60.0)).abs() < 1e-5, "in the water, it wades");
+        for _ in 0..120 {
+            f.follow(Some([1.0, 0.1]), false, 1.0 / 60.0);
+        }
+        assert_eq!(f.sphere[1], FINGER_LIFTED, "a resting pointer lifts it out");
+    }
+
+    #[test]
     fn step_params_match_wgsl_size() {
-        // 4 vec4-sized rows of scalars, then 16 + 16 + 4 vec4s
-        assert_eq!(std::mem::size_of::<super::StepParams>(), 16 * 4 + 16 * 36);
+        // 4 vec4-sized rows of scalars, the finger's 2 vec4s, then 16 + 16 + 4 vec4s
+        assert_eq!(std::mem::size_of::<super::StepParams>(), 16 * 4 + 16 * 2 + 16 * 36);
         assert!(std::mem::size_of::<super::StepParams>() as u64 <= super::SLOT);
     }
 }
