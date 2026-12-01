@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Kansei — Neural fluid</title>
+    <style>
+        body { margin: 0; background: #000; overflow: hidden; }
+        canvas { width: 100vw; height: 100vh; display: block; touch-action: none; }
+        .panel { position: fixed; top: 12px; left: 12px; max-width: min(420px, calc(100vw - 24px)); padding: 10px 12px; border-radius: 8px;
+                 background: rgba(10, 12, 16, 0.72); color: #dde; font: 13px/1.4 system-ui, sans-serif; }
+        .panel h1 { font-size: 14px; margin: 0 0 4px; font-weight: 600; }
+        .panel p { margin: 0 0 8px; color: #aab; }
+        .row { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; align-items: center; }
+        .row span { color: #889; margin-right: 4px; min-width: 44px; }
+        button { font: inherit; padding: 3px 8px; border-radius: 5px; border: 1px solid #445; background: #1c2028; color: #dde; cursor: pointer; }
+        button.on { background: #3a5a8c; border-color: #5a7ab0; color: #fff; }
+        button:disabled { opacity: 0.4; cursor: default; }
+        #hud { white-space: pre; margin: 6px 0 0; font: 12px/1.35 ui-monospace, monospace; color: #cfd; }
+    </style>
+</head>
+<body>
+    <canvas id="kansei"></canvas>
+    <div class="panel">
+        <h1>Neural fluid</h1>
+        <p>Kansei simulates the water and moves the bodies but lights nothing: it renders positions, normals, surface ids,
+           the water's surface and the light's place. A U-Net trained on Cycles renders draws every light in the frame,
+           caustics, reflections and refractions included, in WGSL compute. Drag to orbit, wheel to zoom.</p>
+        <div class="row"><span>show</span>
+            <button data-mode="neural" class="on">neural</button>
+            <button data-mode="unlit">unlit input</button>
+            <button data-mode="reference" disabled title="a still's Cycles render">Cycles reference</button>
+        </div>
+        <div class="row" id="stills"><span>scene</span>
+            <button id="live" class="on">live</button>
+            <button id="pause">pause</button>
+        </div>
+        <div id="hud">loading…</div>
+    </div>
+    <script type="module">
+        import init, { start, set_mode, show_still, show_live, set_paused } from '../pkg/kansei_wasm_neural_fluid.js';
+        const params = new URLSearchParams(location.search);
+        const modeButtons = [...document.querySelectorAll('[data-mode]')];
+        const reference = document.querySelector('[data-mode="reference"]');
+        const sceneButtons = [];
+        const select = (buttons, on) => buttons.forEach(b => b.classList.toggle('on', b === on));
+        const mode = name => { set_mode(name); select(modeButtons, modeButtons.find(b => b.dataset.mode === name)); };
+        modeButtons.forEach(b => b.onclick = () => mode(b.dataset.mode));
+        const live = document.getElementById('live');
+        sceneButtons.push(live);
+        live.onclick = () => {
+            show_live(); select(sceneButtons, live);
+            reference.disabled = true;
+            if (reference.classList.contains('on')) mode('neural');
+        };
+        let paused = false;
+        document.getElementById('pause').onclick = e => { paused = !paused; set_paused(paused); e.target.classList.toggle('on', paused); };
+        await init();
+        // the stills: frames of the held-out sequence with their Cycles renders
+        try {
+            const names = await (await fetch('stills/stills.json')).json();
+            const row = document.getElementById('stills');
+            names.forEach((name, i) => {
+                const b = document.createElement('button');
+                b.textContent = `still ${i + 1}`;
+                b.title = name;
+                b.onclick = async () => { await show_still(name); select(sceneButtons, b); reference.disabled = false; };
+                row.insertBefore(b, document.getElementById('pause'));
+                sceneButtons.push(b);
+            });
+        } catch (e) { console.warn('no stills', e); }
+        if (params.get('mode')) select(modeButtons, modeButtons.find(b => b.dataset.mode === params.get('mode')) ?? modeButtons[0]);
+        await start('kansei');
+    </script>
+</body>
+</html>

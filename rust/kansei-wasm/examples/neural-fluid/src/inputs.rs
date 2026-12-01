@@ -1,0 +1,276 @@
+//! The network's inputs: the two layers `world::World` draws, at the network's resolution, and
+//! the water's heights, packed by one compute pass into a tensor of `CHANNELS` channels, four to
+//! a `vec4<f32>`, group by group (`[group][y][x]`), each normalised by the statistics the network
+//! was trained with (`unet::Network::mean`, `inv_std`; none for the dump).
+//!
+//! | group | channels |
+//! |---|---|
+//! | 0 | opaque layer's world position (0 for the sky), geometry mask |
+//! | 1 | its world normal, a metal's roughness |
+//! | 2 | its surface, one-hot: tiles, deck, clay, metal |
+//! | 3 | glass (one-hot), albedo (the tiles' pattern; a metal's F0; glass's tint) |
+//! | 4 | water mask (the surface in front of the opaque layer), the water's normal there |
+//! | 5 | the view ray's path through the water to the opaque layer (m); the water's depth over the opaque point (the height field at its x, z, less its height); the height field's normal there (x, z) |
+//! | 6 | view direction (world), the light's radius |
+//! | 7 | direction to the light from the opaque point, and its distance |
+//! | 8 | direction to the light from the water's surface, and its distance |
+//!
+//! These are positions, directions and ids: nothing is lit, shadowed, reflected or refracted.
+
+use bytemuck::{Pod, Zeroable};
+use kansei_core::cameras::Camera;
+use kansei_core::renderers::{GBuffer, Renderer};
+
+use crate::scene::{Light, GRID, POOL_HALF};
+use crate::world::World;
+
+pub const CHANNELS: usize = 36;
+pub const GROUPS: usize = CHANNELS / 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PackParams {
+    inv_view_proj: [[f32; 4]; 4],
+    camera: [f32; 4],
+    light: [f32; 4],
+    grid: [f32; 4],
+    dims: [u32; 4],
+}
+
+pub const PACK_WGSL: &str = r#"
+struct Pack {
+    inv_view_proj: mat4x4f,
+    camera: vec4f,
+    light: vec4f,
+    // origin x, origin z, cell, pool half x
+    grid: vec4f,
+    // width, height, grid columns, grid rows
+    dims: vec4u,
+};
+@group(0) @binding(0) var<uniform> pack: Pack;
+@group(0) @binding(1) var a_position: texture_2d<f32>;
+@group(0) @binding(2) var a_normal: texture_2d<f32>;
+@group(0) @binding(3) var a_albedo: texture_2d<f32>;
+@group(0) @binding(4) var b_position: texture_2d<f32>;
+@group(0) @binding(5) var b_normal: texture_2d<f32>;
+@group(0) @binding(6) var<storage, read> heights: array<f32>;
+// mean then 1 / std, a vec4 per group each
+@group(0) @binding(7) var<storage, read> norm: array<vec4f>;
+@group(0) @binding(8) var<storage, read_write> tensor: array<vec4f>;
+
+const POOL_HALF_Z: f32 = KANSEI_POOL_HALF_Z;
+
+fn height_at(i: i32, j: i32) -> f32 {
+    let n = vec2i(pack.dims.zw);
+    return heights[u32(clamp(j, 0, n.y - 1) * n.x + clamp(i, 0, n.x - 1))];
+}
+
+// The height field at (x, z), bilinear.
+fn height(p: vec2f) -> f32 {
+    let g = (p - pack.grid.xy) / pack.grid.z;
+    let i = floor(g);
+    let f = g - i;
+    let a = i32(i.x);
+    let b = i32(i.y);
+    return mix(mix(height_at(a, b), height_at(a + 1, b), f.x), mix(height_at(a, b + 1), height_at(a + 1, b + 1), f.x), f.y);
+}
+
+fn put(g: u32, pixel: u32, v: vec4f) {
+    let count = pack.dims.x * pack.dims.y;
+    tensor[g * count + pixel] = (v - norm[g]) * norm[KANSEI_GROUPS + g];
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= pack.dims.x || id.y >= pack.dims.y) {
+        return;
+    }
+    let pixel = id.y * pack.dims.x + id.x;
+    let c = vec2i(id.xy);
+    let a_p = textureLoad(a_position, c, 0);
+    let a_n = textureLoad(a_normal, c, 0);
+    let a_c = textureLoad(a_albedo, c, 0);
+    let b_p = textureLoad(b_position, c, 0);
+    let b_n = textureLoad(b_normal, c, 0);
+
+    // the view ray through the pixel's centre
+    let ndc = vec2f((f32(id.x) + 0.5) / f32(pack.dims.x) * 2.0 - 1.0, 1.0 - (f32(id.y) + 0.5) / f32(pack.dims.y) * 2.0);
+    let far = pack.inv_view_proj * vec4f(ndc, 1.0, 1.0);
+    let view = normalize(far.xyz / far.w - pack.camera.xyz);
+
+    let id_ = u32(round(a_p.w));
+    let geometry = select(0.0, 1.0, id_ > 0u);
+    let p = a_p.xyz * geometry;
+    let n = a_n.xyz * geometry;
+    let d_opaque = select(1e9, distance(p, pack.camera.xyz), id_ > 0u);
+    let d_water = distance(b_p.xyz, pack.camera.xyz);
+    let water = select(0.0, 1.0, b_p.w > 0.5 && d_water < d_opaque - 1e-3);
+
+    var onehot = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    if (id_ > 0u && id_ <= 5u) {
+        onehot[id_] = 1.0;
+    }
+
+    // the water over the opaque point: its depth there and the field's normal
+    var depth = 0.0;
+    var n_above = vec2f(0.0);
+    let inside = abs(p.x) <= pack.grid.w && abs(p.z) <= POOL_HALF_Z && geometry > 0.5;
+    if (inside) {
+        depth = clamp(height(p.xz) - p.y, -1.0, 1.0);
+        let e = pack.grid.z;
+        let dx = (height(p.xz + vec2f(e, 0.0)) - height(p.xz - vec2f(e, 0.0))) / (2.0 * e);
+        let dz = (height(p.xz + vec2f(0.0, e)) - height(p.xz - vec2f(0.0, e))) / (2.0 * e);
+        n_above = normalize(vec3f(-dx, 1.0, -dz)).xz;
+    }
+    let path = select(0.0, min(d_opaque - d_water, 3.0), water > 0.5);
+
+    let to_light = pack.light.xyz - p;
+    let l_opaque = select(vec4f(0.0), vec4f(normalize(to_light), length(to_light)), geometry > 0.5);
+    let to_light_w = pack.light.xyz - b_p.xyz;
+    let l_water = select(vec4f(0.0), vec4f(normalize(to_light_w), length(to_light_w)), water > 0.5);
+
+    put(0u, pixel, vec4f(p, geometry));
+    put(1u, pixel, vec4f(n, a_n.w * geometry));
+    put(2u, pixel, vec4f(onehot[1], onehot[2], onehot[3], onehot[4]));
+    put(3u, pixel, vec4f(onehot[5], a_c.rgb * geometry));
+    put(4u, pixel, vec4f(water, b_n.xyz * water));
+    put(5u, pixel, vec4f(path, depth, n_above));
+    put(6u, pixel, vec4f(view, pack.light.w));
+    put(7u, pixel, l_opaque);
+    put(8u, pixel, l_water);
+}
+"#;
+
+fn pack_wgsl() -> String {
+    PACK_WGSL.replace("KANSEI_POOL_HALF_Z", &format!("{:?}", POOL_HALF[1])).replace("KANSEI_GROUPS", &format!("{GROUPS}u"))
+}
+
+/// The layers' GBuffers and the packing pass, at one resolution.
+pub struct Inputs {
+    pub width: u32,
+    pub height: u32,
+    pub opaque: GBuffer,
+    pub water: GBuffer,
+    params: wgpu::Buffer,
+    norm: wgpu::Buffer,
+    /// The packed, normalised inputs (`GROUPS × height × width` vec4s).
+    pub tensor: wgpu::Buffer,
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    group: Option<wgpu::BindGroup>,
+    heights_id: Option<wgpu::Buffer>,
+}
+
+impl Inputs {
+    pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("NeuralFluid/Pack"), size: std::mem::size_of::<PackParams>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let norm = device.create_buffer(&wgpu::BufferDescriptor { label: Some("NeuralFluid/InputNorm"), size: (GROUPS * 2 * 16) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let tensor = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("NeuralFluid/InputTensor"),
+            size: (GROUPS as u64) * width as u64 * height as u64 * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("NeuralFluid/Pack"), source: wgpu::ShaderSource::Wgsl(pack_wgsl().into()) });
+        let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
+        let texture = wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false };
+        let storage = |read_only: bool| wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("NeuralFluid/Pack"),
+            entries: &[
+                entry(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
+                entry(1, texture),
+                entry(2, texture),
+                entry(3, texture),
+                entry(4, texture),
+                entry(5, texture),
+                entry(6, storage(true)),
+                entry(7, storage(true)),
+                entry(8, storage(false)),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("NeuralFluid/Pack"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("NeuralFluid/Pack"), layout: Some(&pipeline_layout), module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
+        Self {
+            width,
+            height,
+            opaque: GBuffer::new(device, width, height, 1),
+            water: GBuffer::new(device, width, height, 1),
+            params,
+            norm,
+            tensor,
+            pipeline,
+            layout,
+            group: None,
+            heights_id: None,
+        }
+    }
+
+    /// Normalise by these (per channel; the identity for the dump).
+    pub fn set_normalisation(&self, queue: &wgpu::Queue, mean: &[f32], inv_std: &[f32]) {
+        let data: Vec<f32> = mean.iter().chain(inv_std).copied().collect();
+        queue.write_buffer(&self.norm, 0, bytemuck::cast_slice(&data));
+    }
+
+    /// Draw both layers from `camera` and pack them with `heights` and `light`.
+    pub fn render(&mut self, renderer: &mut Renderer, world: &mut World, camera: &mut Camera, heights: &wgpu::Buffer, light: &Light) {
+        renderer.render_scene_offscreen(&mut world.opaque, camera, &self.opaque);
+        renderer.render_scene_offscreen(&mut world.water, camera, &self.water);
+        let device = renderer.device();
+        if self.heights_id.as_ref() != Some(heights) {
+            self.group = None;
+        }
+        if self.group.is_none() {
+            self.group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("NeuralFluid/Pack"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.opaque.color_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.opaque.normal_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.opaque.albedo_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.water.color_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.water.normal_view) },
+                    wgpu::BindGroupEntry { binding: 6, resource: heights.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: self.norm.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: self.tensor.as_entire_binding() },
+                ],
+            }));
+            self.heights_id = Some(heights.clone());
+        }
+        let vp = camera.projection_matrix.to_glam() * camera.view_matrix.to_glam();
+        let c = camera.position();
+        let p = PackParams {
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
+            camera: [c.x, c.y, c.z, 1.0],
+            light: [light.position[0], light.position[1], light.position[2], light.radius],
+            grid: [-POOL_HALF[0], -POOL_HALF[1], 2.0 * POOL_HALF[0] / (GRID[0] - 1) as f32, POOL_HALF[0]],
+            dims: [self.width, self.height, GRID[0], GRID[1]],
+        };
+        let queue = renderer.queue();
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("NeuralFluid/Pack") });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("NeuralFluid/Pack"), timestamp_writes: kansei_core::profiling::gpu_pass("NeuralFluid/Pack").as_ref().map(kansei_core::profiling::PassStamp::compute) });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, self.group.as_ref().unwrap(), &[]);
+            pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+        }
+        queue.submit(Some(encoder.finish()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pack_wgsl_is_valid() {
+        let code = super::pack_wgsl();
+        let module = naga::front::wgsl::parse_str(&code).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&code)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("valid WGSL");
+    }
+
+    #[test]
+    fn pack_params_size() {
+        assert_eq!(std::mem::size_of::<super::PackParams>(), 64 + 16 * 4);
+    }
+}

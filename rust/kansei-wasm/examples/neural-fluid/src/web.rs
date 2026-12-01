@@ -1,0 +1,184 @@
+//! The page: `start` runs the example on a canvas; the page's buttons call `set_mode`,
+//! `show_still`, `show_live` and `set_paused`.
+//!
+//! Query parameters: `?mode=neural|unlit|reference`, `?res=<height>` (the network's rows, 288 by
+//! default, its width following the canvas), `?still=<name>`, `?orbit=0` (no slow orbit),
+//! `?perf=1` (Kansei's performance overlay).
+
+use std::cell::RefCell;
+
+use kansei_core::controls::CameraControls;
+use kansei_core::math::{Vec3, Vec4};
+use kansei_core::renderers::RendererConfig;
+use kansei_wasm::{fetch_bytes, flag, param, param_or, set_text, Canvas};
+use wasm_bindgen::prelude::*;
+
+use crate::scene::{View, DISTANCE, ELEVATION, NET_HEIGHT, ORBIT_TARGET};
+use crate::unet::Network;
+use crate::view::Mode;
+use crate::{NeuralFluid, Still};
+
+enum Command {
+    Mode(Mode),
+    Still(Option<Still>),
+    Paused(bool),
+}
+
+thread_local! {
+    static COMMANDS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
+}
+
+fn push(c: Command) {
+    COMMANDS.with(|q| q.borrow_mut().push(c));
+}
+
+/// Show the network's frame (`neural`), its inputs (`unlit`) or a still's Cycles render
+/// (`reference`).
+#[wasm_bindgen]
+pub fn set_mode(name: &str) {
+    if let Some(m) = Mode::parse(name) {
+        push(Command::Mode(m));
+    }
+}
+
+#[wasm_bindgen]
+pub fn set_paused(paused: bool) {
+    push(Command::Paused(paused));
+}
+
+/// Back to the live scene.
+#[wasm_bindgen]
+pub fn show_live() {
+    push(Command::Still(None));
+}
+
+/// Load a still of the held-out sequence (`stills/<name>.json`, `.h.bin`, `.png`) and show it.
+#[wasm_bindgen]
+pub async fn show_still(name: String) -> Result<(), JsValue> {
+    let json = fetch_bytes(&format!("stills/{name}.json")).await?;
+    let heights = fetch_bytes(&format!("stills/{name}.h.bin")).await?;
+    let mut still = Still::from_dump(&json, &heights).map_err(|e| JsValue::from_str(&e))?;
+    if let Ok(png) = fetch_bytes(&format!("stills/{name}.png")).await {
+        if let Ok(img) = image::load_from_memory(&png) {
+            let rgba = img.to_rgba8();
+            still.reference = Some((rgba.width(), rgba.height(), rgba.into_raw()));
+        }
+    }
+    push(Command::Still(Some(still)));
+    Ok(())
+}
+
+/// The network's resolution for a canvas: `rows` high, as wide as the canvas's aspect makes it.
+fn net_size((w, h): (u32, u32), rows: u32) -> (u32, u32) {
+    let aspect = w.max(1) as f32 / h.max(1) as f32;
+    (((rows as f32 * aspect).round() as u32).max(16), rows)
+}
+
+#[wasm_bindgen]
+pub async fn start(canvas_id: &str) -> Result<(), JsValue> {
+    let canvas = Canvas::find(canvas_id)?;
+    let mut renderer = canvas.renderer(RendererConfig { sample_count: 1, clear_color: Vec4::new(0.0, 0.0, 0.0, 0.0), ..Default::default() }).await;
+    let network = match fetch_bytes("weights/neural_fluid.nfw").await {
+        Ok(bytes) => match Network::parse(&bytes) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                log::error!("weights: {e}");
+                None
+            }
+        },
+        Err(e) => {
+            log::error!("weights: {e:?}");
+            None
+        }
+    };
+    let rows = param_or("res", NET_HEIGHT);
+    let (w, h) = net_size(canvas.size(), rows);
+    let mut app = NeuralFluid::new(&renderer, renderer.presentation_format(), network, w, h);
+    if let Some(m) = param("mode").as_deref().and_then(Mode::parse) {
+        app.mode = m;
+    }
+    if let Some(name) = param("still") {
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Err(e) = show_still(name).await {
+                log::error!("still: {e:?}");
+            }
+        });
+    }
+    let target = Vec3::new(ORBIT_TARGET[0], ORBIT_TARGET[1], ORBIT_TARGET[2]);
+    let mut controls = CameraControls::from_canvas(canvas.element(), target, 3.7);
+    controls.set_elevation(0.8);
+    controls.set_azimuth(0.9);
+    let mut orbit = flag("orbit", true);
+    renderer.set_profiling(true);
+    let (mut frames, mut since, mut gpu) = (0u32, 0.0f64, None::<(f64, f64)>);
+
+    kansei_wasm::run(&canvas, move |frame| {
+        if let Some(size) = frame.resized {
+            renderer.resize(size.0, size.1);
+            let (w, h) = net_size(size, rows);
+            app.set_size(&renderer, w, h);
+        }
+        for c in COMMANDS.with(|q| std::mem::take(&mut *q.borrow_mut())) {
+            match c {
+                Command::Mode(m) => app.mode = m,
+                Command::Paused(p) => app.paused = p,
+                Command::Still(s) => app.set_still(&renderer, s),
+            }
+        }
+        // the camera: dragged (which stops the slow orbit) within the range the network saw
+        if controls.is_dirty() {
+            orbit = false;
+        }
+        if orbit {
+            controls.set_azimuth(controls.azimuth() + 0.04 * frame.dt);
+        }
+        controls.set_elevation(controls.elevation().clamp(ELEVATION[0], ELEVATION[1]));
+        controls.radius = controls.radius.clamp(DISTANCE[0], DISTANCE[1]);
+        let (az, el, r) = (controls.azimuth(), controls.elevation(), controls.radius);
+        let view = View {
+            position: [target.x + r * az.sin() * el.cos(), target.y + r * el.sin(), target.z + r * az.cos() * el.cos()],
+            target: ORBIT_TARGET,
+        };
+
+        app.advance(&renderer, frame.dt.min(1.0 / 20.0));
+        let Some(surface) = renderer.acquire_surface_texture() else { return };
+        let out = surface.texture.create_view(&Default::default());
+        app.render(&mut renderer, view, &out);
+        renderer.queue().present(surface);
+        renderer.end_profiled_frame();
+
+        // the HUD, twice a second: frame interval, and the network's and the inputs' GPU time
+        frames += 1;
+        if frame.time - since >= 0.5 {
+            let profile = renderer.take_profile();
+            let pass = |label: &str| {
+                let ms: Vec<f64> = profile.gpu.iter().filter(|p| p.label == label).map(|p| p.busy_ms).collect();
+                (!ms.is_empty()).then(|| ms.iter().sum::<f64>() / ms.len() as f64)
+            };
+            if let (Some(net), Some(pack)) = (pass("NeuralFluid/UNet"), pass("NeuralFluid/Pack")) {
+                gpu = Some((net, pack));
+            }
+            let interval = (frame.time - since) * 1000.0 / frames as f64;
+            let (nw, nh) = app.size();
+            let gpu_text = match (app.mode, gpu) {
+                (Mode::Neural, Some((n, p))) => format!("network {n:.2} ms · packing {p:.2} ms (GPU)"),
+                (Mode::Neural, None) => "GPU time: n/a".into(),
+                _ => "network not run in this view".into(),
+            };
+            if app.mode != Mode::Neural {
+                gpu = None;
+            }
+            let state = match app.still() {
+                Some(s) => format!("still {}", s.name),
+                None if app.paused => "paused".into(),
+                None => "live".into(),
+            };
+            let net = app.unet.as_ref().map_or("no weights".into(), |u| format!("{nw}×{nh}, {:.1} GMAC", u.macs as f64 / 1e9));
+            set_text("hud", &format!("{} · {state}\n{interval:.1} ms a frame\n{gpu_text}\nnetwork {net}", app.mode.name()));
+            frames = 0;
+            since = frame.time;
+        }
+        kansei_wasm::perf::profile(&mut renderer);
+    });
+    Ok(())
+}
