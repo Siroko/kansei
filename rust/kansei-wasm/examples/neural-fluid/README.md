@@ -26,16 +26,20 @@ RESULTS_PLACEHOLDER
    albedo (the mosaic's and stone's patterns, Sponza's textures with the plants' alpha masks)
    and glass's index of refraction: no light.
 3. **Packing** (`src/inputs.rs`): one compute pass turns the two layers and the height field into
-   40 input channels, normalised by the statistics the network was trained with: the opaque
+   44 input channels, normalised by the statistics the network was trained with: the opaque
    point's position, normal, surface (one-hot: tiles, stone, clay, metal, glass), albedo,
    roughness and glass's index; the water's mask and normal where the view ray meets it first,
    the ray's path through the water, the water's depth over the opaque point and the height
    field's normal there; where the line from an underwater point to the sun meets the water, the
-   height field's height and normal there and the line's length under water; the view
-   direction; the direction and distance to the sun from the opaque point and from the water's
-   surface, and its radius. All positions, directions and ids: no light is computed.
+   height field's height and normal there, its curvature at two scales and the line's length
+   under water; the view direction; the direction and distance to the sun from the opaque point
+   and from the water's surface, and its radius. Through the water the opaque point is not the
+   one straight behind the pixel but where the refracted view ray lands: the pass marches that
+   ray in screen space against the opaque layer's positions (bisecting the last step), reads the
+   opaque channels there, and says whether it landed and how far the point moved. All positions,
+   directions and ids: no light is computed.
 4. **The network** (`src/unet.rs`): a five-level U-Net (widths 24, 32, 48, 64, 96; 516k
-   parameters, 7.7 GMAC at 512 × 288) in WGSL compute: 3 × 3 convolutions as 4 × 4 weight blocks
+   parameters, 8.0 GMAC at 512 × 288) in WGSL compute: 3 × 3 convolutions as 4 × 4 weight blocks
    on vec4 channel groups (generated with every accumulator in a register), stride 2 down,
    bilinear upsampling and the skip concatenated up, a 1 × 1 head to log radiance. Its output is
    linear radiance at the network's resolution.
