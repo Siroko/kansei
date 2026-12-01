@@ -8,6 +8,7 @@ floats) beside the inputs, so training reads raw arrays only.
 import glob
 import json
 import os
+import time
 
 import numpy as np
 
@@ -90,6 +91,8 @@ def prepare(data_dir, refs_dir, min_brightness=MIN_BRIGHTNESS):
             continue
         if name in rejected or not os.path.exists(exr):
             continue
+        if time.time() - os.path.getmtime(exr) < 30:
+            continue  # still being written by a render that runs alongside
         rgb = read_exr(exr)
         if display(rgb).mean() < min_brightness:
             rejected.add(name)
