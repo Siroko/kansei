@@ -19,8 +19,8 @@ use crate::scene::{Body, Rng, Script, GRID, POOL_HALF};
 pub const STEP: f32 = 1.0 / 240.0;
 /// Steps a frame at most (the simulation falls behind real time below 30 frames a second).
 pub const MAX_SUBSTEPS: usize = 8;
-/// Bodies that push the water.
-pub const MAX_BODIES: usize = 8;
+/// Bodies that push the water (those far from it push nothing: see `displaced`).
+pub const MAX_BODIES: usize = 16;
 const MAX_DROPS: usize = 4;
 /// Wave speed (m/s), the pull back to the still level (1/s²), damping (1/s), the heights'
 /// diffusion (m²/s), the coupling's share of the volume displaced, and the highest wave (m).
@@ -31,7 +31,7 @@ const DIFFUSION: f32 = 0.00006;
 const COUPLING: f32 = 0.35;
 const MAX_HEIGHT: f32 = 0.04;
 /// A step's parameters' slot (WebGPU's dynamic offset alignment).
-const SLOT: u64 = 512;
+const SLOT: u64 = 768;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -71,8 +71,8 @@ struct Step {
     coupling: f32,
     max_height: f32,
     pad: vec2f,
-    before: array<vec4f, 8>,
-    after: array<vec4f, 8>,
+    before: array<vec4f, 16>,
+    after: array<vec4f, 16>,
     drop: array<vec4f, 4>,
 };
 @group(0) @binding(0) var<uniform> params: Step;
@@ -399,8 +399,8 @@ mod tests {
 
     #[test]
     fn step_params_match_wgsl_size() {
-        // 4 vec4-sized rows of scalars, then 8 + 8 + 4 vec4s
-        assert_eq!(std::mem::size_of::<super::StepParams>(), 16 * 4 + 16 * 20);
+        // 4 vec4-sized rows of scalars, then 16 + 16 + 4 vec4s
+        assert_eq!(std::mem::size_of::<super::StepParams>(), 16 * 4 + 16 * 36);
         assert!(std::mem::size_of::<super::StepParams>() as u64 <= super::SLOT);
     }
 }

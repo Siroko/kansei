@@ -5,15 +5,16 @@
 //!
 //! | group | channels |
 //! |---|---|
-//! | 0 | opaque layer's world position (0 for the sky), geometry mask |
-//! | 1 | its world normal, a metal's roughness |
-//! | 2 | its surface, one-hot: tiles, deck, clay, metal |
-//! | 3 | glass (one-hot), albedo (the tiles' pattern; a metal's F0; glass's tint) |
+//! | 0 | opaque layer's world position (0 for the sky), glass's index of refraction less 1 (0 elsewhere) |
+//! | 1 | its world normal, a metal's or glass's roughness |
+//! | 2 | its surface, one-hot: tiles, stone, clay, metal |
+//! | 3 | glass (one-hot), albedo (the mosaic's and pavers' patterns; a metal's F0; glass's tint) |
 //! | 4 | water mask (the surface in front of the opaque layer), the water's normal there |
 //! | 5 | the view ray's path through the water to the opaque layer (m); the water's depth over the opaque point (the height field at its x, z, less its height); the height field's normal there (x, z) |
 //! | 6 | view direction (world), the light's radius |
 //! | 7 | direction to the light from the opaque point, and its distance |
 //! | 8 | direction to the light from the water's surface, and its distance |
+//! | 9 | where the line from an underwater opaque point to the light meets the still water's level: the height field's normal there (x, z) and height, and the line's length under water (0 above water) |
 //!
 //! These are positions, directions and ids: nothing is lit, shadowed, reflected or refracted.
 
@@ -24,7 +25,7 @@ use kansei_core::renderers::{GBuffer, Renderer};
 use crate::scene::{Light, GRID, POOL_HALF};
 use crate::world::World;
 
-pub const CHANNELS: usize = 36;
+pub const CHANNELS: usize = 40;
 pub const GROUPS: usize = CHANNELS / 4;
 
 #[repr(C)]
@@ -57,6 +58,7 @@ struct Pack {
 // mean then 1 / std, a vec4 per group each
 @group(0) @binding(7) var<storage, read> norm: array<vec4f>;
 @group(0) @binding(8) var<storage, read_write> tensor: array<vec4f>;
+@group(0) @binding(9) var a_spare: texture_2d<f32>;
 
 const POOL_HALF_Z: f32 = KANSEI_POOL_HALF_Z;
 
@@ -89,6 +91,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let c = vec2i(id.xy);
     let a_p = textureLoad(a_position, c, 0);
     let a_n = textureLoad(a_normal, c, 0);
+    let a_s = textureLoad(a_spare, c, 0);
     let a_c = textureLoad(a_albedo, c, 0);
     let b_p = textureLoad(b_position, c, 0);
     let b_n = textureLoad(b_normal, c, 0);
@@ -124,12 +127,26 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
     let path = select(0.0, min(d_opaque - d_water, 3.0), water > 0.5);
 
+    // the line from an underwater opaque point toward the light, where it meets the still water
+    var entry = vec4f(0.0);
+    let l = normalize(pack.light.xyz - p);
+    if (inside && depth > 0.005 && l.y > 0.05) {
+        let along = -p.y / l.y;
+        let e = p.xz + l.xz * along;
+        if (abs(e.x) <= pack.grid.w && abs(e.y) <= POOL_HALF_Z) {
+            let s = pack.grid.z;
+            let ex = (height(e + vec2f(s, 0.0)) - height(e - vec2f(s, 0.0))) / (2.0 * s);
+            let ez = (height(e + vec2f(0.0, s)) - height(e - vec2f(0.0, s))) / (2.0 * s);
+            entry = vec4f(normalize(vec3f(-ex, 1.0, -ez)).xz, height(e), along);
+        }
+    }
+
     let to_light = pack.light.xyz - p;
     let l_opaque = select(vec4f(0.0), vec4f(normalize(to_light), length(to_light)), geometry > 0.5);
     let to_light_w = pack.light.xyz - b_p.xyz;
     let l_water = select(vec4f(0.0), vec4f(normalize(to_light_w), length(to_light_w)), water > 0.5);
 
-    put(0u, pixel, vec4f(p, geometry));
+    put(0u, pixel, vec4f(p, a_s.x * geometry));
     put(1u, pixel, vec4f(n, a_n.w * geometry));
     put(2u, pixel, vec4f(onehot[1], onehot[2], onehot[3], onehot[4]));
     put(3u, pixel, vec4f(onehot[5], a_c.rgb * geometry));
@@ -138,6 +155,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     put(6u, pixel, vec4f(view, pack.light.w));
     put(7u, pixel, l_opaque);
     put(8u, pixel, l_water);
+    put(9u, pixel, entry);
 }
 "#;
 
@@ -187,6 +205,7 @@ impl Inputs {
                 entry(6, storage(true)),
                 entry(7, storage(true)),
                 entry(8, storage(false)),
+                entry(9, texture),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("NeuralFluid/Pack"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
@@ -234,6 +253,7 @@ impl Inputs {
                     wgpu::BindGroupEntry { binding: 6, resource: heights.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 7, resource: self.norm.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 8, resource: self.tensor.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.opaque.emissive_view) },
                 ],
             }));
             self.heights_id = Some(heights.clone());

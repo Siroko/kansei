@@ -27,7 +27,8 @@
 //!
 //! `--bench` times the frame headless at each network size: the water's steps, both layers,
 //! the packing, the network and the upscale to `--display`, blocks of frames alternating
-//! between the sizes; it prints the GPU time of each pass (the renderer's profiler) and the
+//! between the sizes; it prints the GPU time of each pass and the frame's GPU span (the
+//! renderer's profiler; on Apple GPUs passes overlap, so the span is the number to read) and the
 //! frame's wall time (the CPU waiting for the GPU every frame).
 
 use std::io::Write;
@@ -268,7 +269,8 @@ fn median(v: &[f64]) -> f64 {
     v.get(v.len() / 2).copied().unwrap_or(0.0)
 }
 
-const BENCH_PASSES: [&str; 4] = ["Renderer/GBufferPass", "NeuralFluid/Pack", "NeuralFluid/UNet", "NeuralFluid/View"];
+/// The passes `--bench` reports (the GBuffer pass runs twice a frame: the two layers).
+const BENCH_PASSES: [&str; 4] = ["Renderer/GBufferOpaquePass", "NeuralFluid/Pack", "NeuralFluid/UNet", "NeuralFluid/View"];
 
 fn bench() {
     let sizes: Vec<(u32, u32)> = arg::<String>("--sizes").unwrap_or_else(|| "512x288,768x432,1024x576".into()).split(',').map(size_arg).collect();
@@ -283,6 +285,7 @@ fn bench() {
     let mut apps: Vec<NeuralFluid> = sizes.iter().map(|&(w, h)| NeuralFluid::new(&renderer, wgpu::TextureFormat::Rgba8Unorm, network.clone(), w, h)).collect();
     let mut wall: Vec<Vec<f64>> = vec![Vec::new(); sizes.len()];
     let mut passes: Vec<Vec<Vec<f64>>> = vec![vec![Vec::new(); BENCH_PASSES.len()]; sizes.len()];
+    let mut spans: Vec<Vec<f64>> = vec![Vec::new(); sizes.len()];
     let warmup = 20;
     let mut t = 0.0f32;
     for round in 0..rounds {
@@ -302,15 +305,17 @@ fn bench() {
                     wall[k].push(start.elapsed().as_secs_f64() * 1e3);
                 }
             }
+            // (the profile is already a frame's average)
             let profile = renderer.take_profile();
+            if round == 0 && k == 0 {
+                eprintln!("{}", profile.report());
+            }
             for (i, label) in BENCH_PASSES.iter().enumerate() {
-                let ms: Vec<f64> = profile.gpu.iter().filter(|p| p.label == *label).map(|p| p.busy_ms).collect();
-                if !ms.is_empty() {
-                    // a frame's total for this label (the GBuffer pass runs twice: two layers)
-                    let per_frame = ms.iter().sum::<f64>() / profile.gpu_frames.max(1) as f64;
-                    passes[k][i].push(per_frame);
+                if let Some(p) = profile.gpu.iter().find(|p| p.label == *label) {
+                    passes[k][i].push(p.busy_ms * p.count.max(1.0));
                 }
             }
+            spans[k].push(profile.gpu_span_ms);
         }
         eprintln!("  round {} of {rounds}", round + 1);
     }
@@ -320,6 +325,7 @@ fn bench() {
     println!("|---|{}", "---|".repeat(sizes.len()));
     println!("| network | {} |", macs.join(" | "));
     println!("| frame, wall | {} |", wall.iter().map(|t| format!("{:.2} ms", median(t))).collect::<Vec<_>>().join(" | "));
+    println!("| frame, GPU span | {} |", spans.iter().map(|t| format!("{:.2} ms", median(t))).collect::<Vec<_>>().join(" | "));
     for (i, label) in BENCH_PASSES.iter().enumerate() {
         println!("| {label} (GPU) | {} |", passes.iter().map(|p| if p[i].is_empty() { "—".into() } else { format!("{:.3} ms", median(&p[i])) }).collect::<Vec<_>>().join(" | "));
     }

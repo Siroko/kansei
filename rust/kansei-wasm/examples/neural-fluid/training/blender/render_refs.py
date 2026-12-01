@@ -3,13 +3,17 @@
 Builds each frame from its JSON (written by `native --dump` or `native --sequence`) and the
 meshes the dump exported, so Cycles sees exactly Kansei's triangles, camera and light:
 
-- the pool's tiles (the same procedural grout as the input shader), the deck, clay: diffuse;
+- the pool's mosaic and the deck's pavers (node groups drawing the input shader's patterns), the
+  coping, wall, gravel, clay and stone: diffuse;
 - metal: Principled, metallic 1, its colour as F0, its roughness;
-- glass: Glass BSDF, index 1.5, its tint; the water: Glass BSDF, index 1.333, its surface the
-  frame's height field with Kansei's normals; the water's triangles inside a glass body are cut
-  away (water does not fill a solid glass ball);
-- the light: a sphere light of the frame's radius (not seen directly by the camera);
-- the sky: a fixed gradient (zenith, horizon, ground).
+- glass and ice: Glass BSDF of the body's index, tint and roughness (frosted above 0); the water:
+  Glass BSDF, index 1.333, its surface the frame's height field with Kansei's normals; the
+  water's triangles inside a glass body are cut away (water does not fill a solid glass ball);
+- the key light: a warm sphere light of the frame's radius (not seen directly by the camera),
+  its power growing with the square of its distance so the scene's irradiance stays the same;
+- the environment: a sunset sky (an HDR image, `nf/constants.py`) lighting the scene and seen in
+  reflections; camera rays see it averaged round the horizon (each elevation's mean colour), a
+  smooth sky the network can draw.
 
 Caustics: refractive casters (water, glass) cast shadow caustics by manifold next event
 estimation (MNEE) onto every diffuse receiver; reflective and refractive caustics are also path
@@ -34,6 +38,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..'))
 from nf import constants as K  # noqa: E402
 
+SHAPES = ('sphere', 'box', 'torus', 'cylinder', 'capsule', 'crystal', 'cluster', 'gem', 'chunk', 'knot')
+
 
 def args():
     argv = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
@@ -48,6 +54,8 @@ def args():
     ap.add_argument('--limit', type=int, default=0)
     ap.add_argument('--position', action='store_true', help='also write the Position pass (registration check)')
     ap.add_argument('--no-mnee', action='store_true')
+    ap.add_argument('--scale', type=float, default=1.0, help='render at this multiple of the frame\'s size (stills)')
+    ap.add_argument('--assets', default='', help='folder with the HDR image (default: <data>/../../assets)')
     return ap.parse_args(argv)
 
 
@@ -118,31 +126,14 @@ def diffuse_material(name, color):
     return m
 
 
-def tile_material():
-    """The pool's tiles: grout every TILE m on the face's plane, from object (Kansei world)
-    coordinates, as the input shader's `tiles` draws them."""
-    m = bpy.data.materials.new('Tiles')
-    m.use_nodes = True
-    nt = m.node_tree
-    nt.nodes.clear()
-    N, L = nt.nodes, nt.links
-    out = N.new('ShaderNodeOutputMaterial')
-    bsdf = N.new('ShaderNodeBsdfDiffuse')
-    L.new(bsdf.outputs[0], out.inputs['Surface'])
-    tc = N.new('ShaderNodeTexCoord')
-    geo = N.new('ShaderNodeNewGeometry')
-    vt = N.new('ShaderNodeVectorTransform')
-    vt.vector_type = 'NORMAL'
-    vt.convert_from = 'WORLD'
-    vt.convert_to = 'OBJECT'
-    L.new(geo.outputs['Normal'], vt.inputs[0])
-    p = N.new('ShaderNodeSeparateXYZ')
-    L.new(tc.outputs['Object'], p.inputs[0])
-    n = N.new('ShaderNodeSeparateXYZ')
-    L.new(vt.outputs[0], n.inputs[0])
+class Nodes:
+    """Helpers for building shader math out of nodes."""
 
-    def math(op, a, b=None, c=None):
-        node = N.new('ShaderNodeMath')
+    def __init__(self, tree):
+        self.N, self.L = tree.nodes, tree.links
+
+    def math(self, op, a, b=None, c=None):
+        node = self.N.new('ShaderNodeMath')
         node.operation = op
         for k, v in enumerate((a, b, c)):
             if v is None:
@@ -150,32 +141,106 @@ def tile_material():
             if isinstance(v, (int, float)):
                 node.inputs[k].default_value = v
             else:
-                L.new(v, node.inputs[k])
+                self.L.new(v, node.inputs[k])
         return node.outputs[0]
 
-    ax, ay, az = (math('ABSOLUTE', n.outputs[k]) for k in range(3))
-    # which plane: x-wall (ax > ay and ax >= az), z-wall (az > ay and az > ax), else floor
-    xwall = math('MULTIPLY', math('GREATER_THAN', ax, ay), math('SUBTRACT', 1.0, math('LESS_THAN', ax, az)))
-    zwall = math('MULTIPLY', math('MULTIPLY', math('GREATER_THAN', az, ay), math('GREATER_THAN', az, ax)), math('SUBTRACT', 1.0, xwall))
-    floor = math('SUBTRACT', math('SUBTRACT', 1.0, xwall), zwall)
-    px, py, pz = p.outputs[0], p.outputs[1], p.outputs[2]
-    # u: x on the floor and z-walls, z on x-walls; v: z on the floor, y on the walls
-    u = math('ADD', math('MULTIPLY', px, math('ADD', floor, zwall)), math('MULTIPLY', pz, xwall))
-    v = math('ADD', math('MULTIPLY', pz, floor), math('MULTIPLY', py, math('ADD', xwall, zwall)))
+    def fract(self, x):
+        return self.math('SUBTRACT', x, self.math('FLOOR', x))
 
-    def grout(c):
-        q = math('ADD', math('DIVIDE', c, K.TILE), 0.5)
-        f = math('SUBTRACT', q, math('FLOOR', q))
-        d = math('MULTIPLY', math('ABSOLUTE', math('SUBTRACT', f, 0.5)), K.TILE)
-        return math('LESS_THAN', d, K.GROUT)
+    def mix_color(self, factor, a, b):
+        mix = self.N.new('ShaderNodeMix')
+        mix.data_type = 'RGBA'
+        self.L.new(factor, mix.inputs['Factor'])
+        for name, v in (('A', a), ('B', b)):
+            if isinstance(v, tuple):
+                mix.inputs[name].default_value = (*v, 1.0)
+            else:
+                self.L.new(v, mix.inputs[name])
+        return mix.outputs['Result']
 
-    line = math('MAXIMUM', grout(u), grout(v))
-    mix = N.new('ShaderNodeMix')
-    mix.data_type = 'RGBA'
-    L.new(line, mix.inputs['Factor'])
-    mix.inputs['A'].default_value = (*K.TILE_COLOR, 1.0)
-    mix.inputs['B'].default_value = (*K.GROUT_COLOR, 1.0)
-    L.new(mix.outputs['Result'], bsdf.inputs['Color'])
+    def scale_color(self, color, k):
+        """A constant colour times a scalar socket, as a colour socket."""
+        comb = self.N.new('ShaderNodeCombineXYZ')
+        for i in range(3):
+            self.L.new(self.math('MULTIPLY', k, color[i]), comb.inputs[i])
+        return comb.outputs[0]
+
+
+def object_coordinates(n):
+    """Object (Kansei world, for the set pieces) position and normal, split into x, y, z."""
+    tc = n.N.new('ShaderNodeTexCoord')
+    geo = n.N.new('ShaderNodeNewGeometry')
+    vt = n.N.new('ShaderNodeVectorTransform')
+    vt.vector_type = 'NORMAL'
+    vt.convert_from = 'WORLD'
+    vt.convert_to = 'OBJECT'
+    n.L.new(geo.outputs['Normal'], vt.inputs[0])
+    p = n.N.new('ShaderNodeSeparateXYZ')
+    n.L.new(tc.outputs['Object'], p.inputs[0])
+    nn = n.N.new('ShaderNodeSeparateXYZ')
+    n.L.new(vt.outputs[0], nn.inputs[0])
+    return p.outputs, nn.outputs
+
+
+def diffuse_from(tree, color_socket):
+    out = tree.nodes.new('ShaderNodeOutputMaterial')
+    bsdf = tree.nodes.new('ShaderNodeBsdfDiffuse')
+    tree.links.new(color_socket, bsdf.inputs['Color'])
+    tree.links.new(bsdf.outputs[0], out.inputs['Surface'])
+
+
+def mosaic_material():
+    """The pool's mosaic, as `world.rs`'s `mosaic` draws it: grout every MOSAIC m on the face's
+    plane, each tile's shade varied by its cell."""
+    m = bpy.data.materials.new('Mosaic')
+    m.use_nodes = True
+    m.node_tree.nodes.clear()
+    n = Nodes(m.node_tree)
+    p, nn = object_coordinates(n)
+    ax, ay, az = (n.math('ABSOLUTE', nn[k]) for k in range(3))
+    xwall = n.math('MULTIPLY', n.math('GREATER_THAN', ax, ay), n.math('SUBTRACT', 1.0, n.math('LESS_THAN', ax, az)))
+    zwall = n.math('MULTIPLY', n.math('MULTIPLY', n.math('GREATER_THAN', az, ay), n.math('GREATER_THAN', az, ax)), n.math('SUBTRACT', 1.0, xwall))
+    floor = n.math('SUBTRACT', n.math('SUBTRACT', 1.0, xwall), zwall)
+    px, py, pz = p[0], p[1], p[2]
+    u = n.math('ADD', n.math('MULTIPLY', px, n.math('ADD', floor, zwall)), n.math('MULTIPLY', pz, xwall))
+    v = n.math('ADD', n.math('MULTIPLY', pz, floor), n.math('MULTIPLY', py, n.math('ADD', xwall, zwall)))
+    qu, qv = n.math('DIVIDE', u, K.MOSAIC), n.math('DIVIDE', v, K.MOSAIC)
+
+    def grout(q):
+        d = n.math('MULTIPLY', n.math('ABSOLUTE', n.math('SUBTRACT', n.fract(n.math('ADD', q, 0.5)), 0.5)), K.MOSAIC)
+        return n.math('LESS_THAN', d, K.MOSAIC_GROUT)
+
+    cu, cv = n.math('FLOOR', qu), n.math('FLOOR', qv)
+    wave = n.math('MULTIPLY', n.math('SINE', n.math('ADD', n.math('MULTIPLY', cu, 2.1), n.math('MULTIPLY', cv, 1.3))),
+                  n.math('COSINE', n.math('SUBTRACT', n.math('MULTIPLY', cu, 0.7), n.math('MULTIPLY', cv, 1.9))))
+    shade = n.math('ADD', 1.0, n.math('MULTIPLY', wave, K.TILE_VARIATION))
+    color = n.mix_color(n.math('MAXIMUM', grout(qu), grout(qv)), n.scale_color(K.TILE_COLOR, shade), K.GROUT_COLOR)
+    diffuse_from(m.node_tree, color)
+    return m
+
+
+def paver_material():
+    """The deck's pavers, as `world.rs`'s `pavers` draws them: a running bond of PAVER slabs,
+    each slab's shade varied by its row and column."""
+    m = bpy.data.materials.new('Pavers')
+    m.use_nodes = True
+    m.node_tree.nodes.clear()
+    n = Nodes(m.node_tree)
+    p, _ = object_coordinates(n)
+    px, pz = p[0], p[2]
+    w, h = K.PAVER
+    row = n.math('FLOOR', n.math('DIVIDE', pz, h))
+    odd = n.math('SUBTRACT', row, n.math('MULTIPLY', 2.0, n.math('FLOOR', n.math('MULTIPLY', row, 0.5))))
+    x = n.math('ADD', px, n.math('MULTIPLY', odd, 0.5 * w))
+    col = n.math('FLOOR', n.math('DIVIDE', x, w))
+    dx = n.math('MULTIPLY', n.math('ABSOLUTE', n.math('SUBTRACT', n.fract(n.math('ADD', n.math('DIVIDE', x, w), 0.5)), 0.5)), w)
+    dz = n.math('MULTIPLY', n.math('ABSOLUTE', n.math('SUBTRACT', n.fract(n.math('ADD', n.math('DIVIDE', pz, h), 0.5)), 0.5)), h)
+    joint = n.math('MAXIMUM', n.math('LESS_THAN', dx, K.PAVER_JOINT), n.math('LESS_THAN', dz, K.PAVER_JOINT))
+    wave = n.math('MULTIPLY', n.math('SINE', n.math('ADD', n.math('MULTIPLY', col, 1.7), n.math('MULTIPLY', row, 2.9))),
+                  n.math('COSINE', n.math('SUBTRACT', n.math('MULTIPLY', col, 0.9), n.math('MULTIPLY', row, 1.3))))
+    shade = n.math('ADD', 1.0, n.math('MULTIPLY', wave, K.PAVER_VARIATION))
+    color = n.mix_color(joint, n.scale_color(K.PAVER_COLOR, shade), K.JOINT_COLOR)
+    diffuse_from(m.node_tree, color)
     return m
 
 
@@ -189,50 +254,66 @@ def metal_material(name, color, roughness):
     return m
 
 
-def glass_material(name, color, ior):
+def glass_material(name, color, ior, roughness=0.0):
     m = bpy.data.materials.new(name)
     m.use_nodes = True
     nt = m.node_tree
     nt.nodes.clear()
     out = nt.nodes.new('ShaderNodeOutputMaterial')
     g = nt.nodes.new('ShaderNodeBsdfGlass')
+    if roughness > 0.0:
+        g.distribution = 'MULTI_GGX'
     g.inputs['Color'].default_value = (*color, 1.0)
-    g.inputs['Roughness'].default_value = 0.0
+    g.inputs['Roughness'].default_value = roughness
     g.inputs['IOR'].default_value = ior
     nt.links.new(g.outputs[0], out.inputs['Surface'])
     return m
 
 
-def sky_world():
+def hdri_world(path):
+    """The HDR environment lighting the scene and seen in reflections; camera rays see each
+    elevation's mean colour of it instead (a smooth sky)."""
     w = bpy.data.worlds.new('Sky')
     w.use_nodes = True
     nt = w.node_tree
     nt.nodes.clear()
     N, L = nt.nodes, nt.links
     out = N.new('ShaderNodeOutputWorld')
-    bg = N.new('ShaderNodeBackground')
-    L.new(bg.outputs[0], out.inputs['Surface'])
+    env = N.new('ShaderNodeTexEnvironment')
+    env.image = bpy.data.images.load(path)
+    img = env.image
+    wpx, hpx = img.size
+    px = np.array(img.pixels[:], dtype=np.float32).reshape(hpx, wpx, 4)
+    rows = px[..., :3].mean(1)                         # bottom row first, as Blender stores it
+    grad = bpy.data.images.new('SkyGradient', 2, hpx, alpha=False, float_buffer=True)
+    g = np.ones((hpx, 2, 4), np.float32)
+    g[:, :, :3] = rows[:, None, :]
+    grad.pixels[:] = g.ravel()
+    grad.pack()
     tc = N.new('ShaderNodeTexCoord')
     sep = N.new('ShaderNodeSeparateXYZ')
     L.new(tc.outputs['Generated'], sep.inputs[0])
-    ramp = N.new('ShaderNodeValToRGB')
-    # elevation (Blender z) from -1 to 1 onto the ramp's 0..1
-    mr = N.new('ShaderNodeMapRange')
-    mr.inputs['From Min'].default_value = -1.0
-    mr.inputs['From Max'].default_value = 1.0
-    L.new(sep.outputs[2], mr.inputs['Value'])
-    L.new(mr.outputs['Result'], ramp.inputs['Fac'])
-    els = ramp.color_ramp.elements
-    els[0].position = 0.0
-    els[0].color = (*K.SKY_GROUND, 1.0)
-    els[1].position = 1.0
-    els[1].color = (*K.SKY_ZENITH, 1.0)
-    e = els.new(0.5)
-    e.color = (*K.SKY_HORIZON, 1.0)
-    e2 = els.new(0.47)
-    e2.color = (*K.SKY_GROUND, 1.0)
-    L.new(ramp.outputs['Color'], bg.inputs['Color'])
-    bg.inputs['Strength'].default_value = 1.0
+    n = Nodes(nt)
+    # elevation of the direction onto the gradient's rows: asin(z) / pi + 0.5
+    v = n.math('ADD', n.math('DIVIDE', n.math('ARCSINE', n.math('MINIMUM', n.math('MAXIMUM', sep.outputs[2], -1.0), 1.0)), math.pi), 0.5)
+    uv = N.new('ShaderNodeCombineXYZ')
+    uv.inputs[0].default_value = 0.5
+    L.new(v, uv.inputs[1])
+    gtex = N.new('ShaderNodeTexImage')
+    gtex.image = grad
+    gtex.extension = 'EXTEND'
+    gtex.interpolation = 'Linear'
+    L.new(uv.outputs[0], gtex.inputs['Vector'])
+    lp = N.new('ShaderNodeLightPath')
+    mix = N.new('ShaderNodeMix')
+    mix.data_type = 'RGBA'
+    L.new(lp.outputs['Is Camera Ray'], mix.inputs['Factor'])
+    L.new(env.outputs['Color'], mix.inputs['A'])
+    L.new(gtex.outputs['Color'], mix.inputs['B'])
+    bg = N.new('ShaderNodeBackground')
+    bg.inputs['Strength'].default_value = K.HDRI_STRENGTH
+    L.new(mix.outputs['Result'], bg.inputs['Color'])
+    L.new(bg.outputs[0], out.inputs['Surface'])
     try:
         w.cycles.is_caustics_light = False
     except AttributeError:
@@ -282,8 +363,8 @@ def setup(a, first):
     cy.sample_clamp_direct = 0.0
     cy.sample_clamp_indirect = 40.0
     cy.seed = 0
-    sc.render.resolution_x = first['width']
-    sc.render.resolution_y = first['height']
+    sc.render.resolution_x = int(round(first['width'] * a.scale))
+    sc.render.resolution_y = int(round(first['height'] * a.scale))
     sc.render.resolution_percentage = 100
     sc.render.film_transparent = False
     sc.render.filter_size = 1.0
@@ -304,22 +385,21 @@ def setup(a, first):
     sc.render.image_settings.exr_codec = 'ZIP'
     vl = sc.view_layers[0]
     vl.use_pass_position = a.position
-    sc.world = sky_world()
+    assets = a.assets or os.path.join(os.path.dirname(os.path.dirname(a.data)), 'assets')
+    sc.world = hdri_world(os.path.join(assets, K.HDRI))
 
     # Kansei's world (y up) under a root turned onto Blender's (z up)
     root = bpy.data.objects.new('Kansei', None)
     sc.collection.objects.link(root)
     root.rotation_euler = (math.pi / 2, 0.0, 0.0)
-    meshes = {}
-    for name in ('pool', 'deck', 'sphere', 'box', 'torus', 'cylinder', 'water'):
-        meshes[name] = read_mesh(os.path.join(a.data, 'meshes', f'{name}.bin'))
-    pool = link('Pool', make_mesh('pool', *meshes['pool']), root)
-    pool.data.materials.append(tile_material())
-    deck = link('Deck', make_mesh('deck', *meshes['deck']), root)
-    deck.data.materials.append(diffuse_material('Deck', K.DECK_COLOR))
-    for ob in (pool, deck):
+    pieces = (('pool', mosaic_material()), ('coping', diffuse_material('Coping', K.COPING_COLOR)), ('deck', paver_material()),
+              ('wall', diffuse_material('Wall', K.WALL_COLOR)), ('ground', diffuse_material('Ground', K.GROUND_COLOR)))
+    meshes = {name: read_mesh(os.path.join(a.data, 'meshes', f'{name}.bin')) for name in SHAPES + ('water',) + tuple(p[0] for p in pieces)}
+    for name, material in pieces:
+        ob = link(name.title(), make_mesh(name, *meshes[name]), root)
+        ob.data.materials.append(material)
         caustics(ob, receiver=not a.no_mnee)
-    shapes = {s: make_mesh(s, *meshes[s]) for s in ('sphere', 'box', 'torus', 'cylinder')}
+    shapes = {s: make_mesh(s, *meshes[s]) for s in SHAPES}
     for me in shapes.values():
         me.materials.append(None)
     cam_data = bpy.data.cameras.new('Camera')
@@ -328,8 +408,7 @@ def setup(a, first):
     cam.parent = root
     sc.camera = cam
     light_data = bpy.data.lights.new('Light', 'POINT')
-    light_data.energy = K.LIGHT_POWER
-    light_data.color = (1.0, 1.0, 1.0)
+    light_data.color = K.LIGHT_COLOR
     try:
         light_data.cycles.is_caustics_light = not a.no_mnee
     except AttributeError:
@@ -354,6 +433,13 @@ def inside(shape, local):
     if shape == 'torus':
         r = np.sqrt(x * x + z * z) - 1.0
         return r * r + y * y < K.TORUS_TUBE ** 2
+    if shape == 'capsule':
+        yc = np.clip(y, -0.5, 0.5)
+        return x * x + (y - yc) ** 2 + z * z < 0.25
+    if shape in ('gem', 'chunk'):
+        return x * x + y * y + z * z < 0.8
+    if shape in ('crystal', 'cluster'):
+        return (x * x + z * z < 0.12) & (np.abs(y) < 0.9)
     return np.zeros(len(local), bool)
 
 
@@ -396,14 +482,14 @@ def render_frame(a, ctx, rec, frames_dir, out_path):
     for k, b in enumerate(rec['frame']['bodies']):
         from_scene = body_matrix(b)
         ob = link(f'Body{k}', ctx['shapes'][b['shape']], ctx['root'], mat4(from_scene.T.ravel()))
-        if b['finish'] == 'clay':
-            mat = diffuse_material(f'Clay{k}', b['color'])
+        if b['finish'] in ('clay', 'stone'):
+            mat = diffuse_material(f'Diffuse{k}', b['color'])
             caustics(ob, receiver=not a.no_mnee)
         elif b['finish'] == 'metal':
             mat = metal_material(f'Metal{k}', b['color'], max(b['roughness'], 0.0))
             caustics(ob, receiver=False)
         else:
-            mat = glass_material(f'Glass{k}', b['color'], K.GLASS_IOR)
+            mat = glass_material(f'Glass{k}', b['color'], b.get('ior', 1.5), max(b['roughness'], 0.0))
             caustics(ob, caster=not a.no_mnee)
         # the shape's mesh is shared: the material goes on the object's slot
         ob.material_slots[0].link = 'OBJECT'
@@ -431,6 +517,8 @@ def render_frame(a, ctx, rec, frames_dir, out_path):
     ctx['light'].matrix_parent_inverse.identity()
     ctx['light'].matrix_basis = Matrix.Translation(L['position'])
     ctx['light'].data.shadow_soft_size = L['radius']
+    # irradiance KEY_IRRADIANCE at the origin facing the light, wherever it is
+    ctx['light'].data.energy = 4.0 * math.pi * float(np.dot(L['position'], L['position'])) * K.KEY_IRRADIANCE
 
     sc.render.filepath = out_path
     bpy.ops.render.render(write_still=True)

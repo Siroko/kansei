@@ -166,51 +166,7 @@ struct Layer {
 @group(0) @binding(5) var<storage, read_write> y: array<vec4f>;
 @group(0) @binding(6) var radiance: texture_storage_2d<rgba16float, write>;
 
-const OG: u32 = KANSEI_OG;
-
-@compute @workgroup_size(8, 8, 1)
-fn conv(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x >= layer.out_size.x || id.y >= layer.out_size.y) {
-        return;
-    }
-    let g0 = id.z * OG;
-    var acc: array<vec4f, OG>;
-    for (var o = 0u; o < OG; o++) {
-        acc[o] = bias[layer.bias + g0 + o];
-    }
-    let gin = layer.groups_a + layer.groups_b;
-    let in_plane = layer.in_size.x * layer.in_size.y;
-    for (var t = 0u; t < 9u; t++) {
-        let sx = i32(id.x * layer.stride + t % 3u) - 1;
-        let sy = i32(id.y * layer.stride + t / 3u) - 1;
-        if (sx < 0 || sy < 0 || sx >= i32(layer.in_size.x) || sy >= i32(layer.in_size.y)) {
-            continue;
-        }
-        let p = u32(sy) * layer.in_size.x + u32(sx);
-        for (var g = 0u; g < layer.groups_a; g++) {
-            let v = a[g * in_plane + p];
-            for (var o = 0u; o < OG; o++) {
-                acc[o] += weights[layer.weights + ((g0 + o) * gin + g) * 9u + t] * v;
-            }
-        }
-        for (var g = 0u; g < layer.groups_b; g++) {
-            let v = b[g * in_plane + p];
-            for (var o = 0u; o < OG; o++) {
-                acc[o] += weights[layer.weights + ((g0 + o) * gin + layer.groups_a + g) * 9u + t] * v;
-            }
-        }
-    }
-    let out_plane = layer.out_size.x * layer.out_size.y;
-    let q = id.y * layer.out_size.x + id.x;
-    for (var o = 0u; o < OG; o++) {
-        var r = acc[o];
-        if (layer.relu != 0u) {
-            r = max(r, vec4f(0.0));
-        }
-        y[(g0 + o) * out_plane + q] = r;
-    }
-}
-
+KANSEI_CONV
 // Bilinear upsampling of `a` (in_size) to out_size, as PyTorch's align_corners=False.
 @compute @workgroup_size(8, 8, 1)
 fn upsample(@builtin(global_invocation_id) id: vec3u) {
@@ -245,6 +201,58 @@ fn head(@builtin(global_invocation_id) id: vec3u) {
     textureStore(radiance, vec2i(id.xy), vec4f(rgb, 1.0));
 }
 "#;
+
+
+/// The 3 × 3 convolution, generated for `og` output groups and `px` pixels (along x) an
+/// invocation, every accumulator a variable of its own (registers, not an indexed array): each
+/// weight block loaded serves `px` pixels, each input loaded `og` groups.
+fn conv_wgsl(og: u32, px: u32) -> String {
+    let mut c = String::new();
+    let each = |f: &dyn Fn(u32, u32) -> String| -> String { (0..og).flat_map(|o| (0..px).map(move |j| (o, j))).map(|(o, j)| f(o, j)).collect() };
+    c += "@compute @workgroup_size(8, 8, 1)\nfn conv(@builtin(global_invocation_id) id: vec3u) {\n";
+    c += &format!("    let x0 = id.x * {px}u;\n");
+    c += "    if (x0 >= layer.out_size.x || id.y >= layer.out_size.y) {\n        return;\n    }\n";
+    c += &format!("    let g0 = id.z * {og}u;\n");
+    c += "    let gin = layer.groups_a + layer.groups_b;\n    let in_plane = layer.in_size.x * layer.in_size.y;\n    let w_in = i32(layer.in_size.x);\n";
+    c += &each(&|o, j| format!("    var acc{o}_{j} = bias[layer.bias + g0 + {o}u];\n"));
+    c += "    for (var t = 0u; t < 9u; t++) {\n";
+    c += "        let sy = i32(id.y * layer.stride + t / 3u) - 1;\n";
+    c += "        if (sy < 0 || sy >= i32(layer.in_size.y)) {\n            continue;\n        }\n";
+    c += "        let row = u32(sy) * layer.in_size.x;\n";
+    for j in 0..px {
+        c += &format!("        let sx{j} = i32((x0 + {j}u) * layer.stride + t % 3u) - 1;\n");
+        c += &format!("        let ok{j} = sx{j} >= 0 && sx{j} < w_in;\n");
+        c += &format!("        let p{j} = row + u32(clamp(sx{j}, 0, w_in - 1));\n");
+    }
+    for (src, first) in [("a", "0u"), ("b", "layer.groups_a")] {
+        let count = if src == "a" { "layer.groups_a" } else { "layer.groups_b" };
+        c += &format!("        for (var g = 0u; g < {count}; g++) {{\n");
+        c += "            let base = g * in_plane;\n";
+        for j in 0..px {
+            c += &format!("            let v{j} = select(vec4f(0.0), {src}[base + p{j}], ok{j});\n");
+        }
+        for o in 0..og {
+            c += &format!("            let m{o} = weights[layer.weights + ((g0 + {o}u) * gin + {first} + g) * 9u + t];\n");
+        }
+        c += &each(&|o, j| format!("            acc{o}_{j} += m{o} * v{j};\n"));
+        c += "        }\n";
+    }
+    c += "    }\n";
+    c += "    let out_plane = layer.out_size.x * layer.out_size.y;\n    let q = id.y * layer.out_size.x + x0;\n";
+    c += "    let lo = select(vec4f(-3.4e38), vec4f(0.0), layer.relu != 0u);\n";
+    for j in 0..px {
+        c += &format!("    if (x0 + {j}u < layer.out_size.x) {{\n");
+        for o in 0..og {
+            c += &format!("        y[(g0 + {o}u) * out_plane + q + {j}u] = max(acc{o}_{j}, lo);\n");
+        }
+        c += "    }\n";
+    }
+    c += "}\n";
+    c
+}
+
+/// Pixels an invocation of the convolution computes.
+const PX: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -296,7 +304,7 @@ fn out_groups_per_invocation(groups: u32) -> u32 {
 }
 
 fn wgsl(og: u32) -> String {
-    UNET_WGSL.replace("KANSEI_OG", &format!("{og}u"))
+    UNET_WGSL.replace("KANSEI_CONV", &conv_wgsl(og, PX))
 }
 
 impl UNet {
@@ -389,7 +397,7 @@ impl UNet {
                     relu: l.relu as u32,
                     target_scale: h.target_scale,
                 },
-                workgroups: [out_size.0.div_ceil(8), out_size.1.div_ceil(8), groups_out / og],
+                workgroups: [out_size.0.div_ceil(8 * PX), out_size.1.div_ceil(8), groups_out / og],
             }
         };
         let mut skips = Vec::new();
@@ -510,6 +518,7 @@ mod tests {
     fn unet_wgsl_is_valid() {
         for og in [1, 2, 4] {
             let code = wgsl(og);
+            assert!(code.contains("acc0_0"));
             let module = naga::front::wgsl::parse_str(&code).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&code)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("valid WGSL");
         }

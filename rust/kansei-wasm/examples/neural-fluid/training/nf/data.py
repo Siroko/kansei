@@ -10,7 +10,13 @@ import json
 import os
 
 import numpy as np
-import torch
+
+try:  # the stills and the figures need only numpy
+    import torch
+    _Dataset = torch.utils.data.Dataset
+except ImportError:
+    torch = None
+    _Dataset = object
 
 from . import constants as K
 
@@ -90,7 +96,7 @@ def radiance_from_target(y):
     return torch.expm1(torch.clamp(y, 0.0, 12.0)) / K.TARGET_SCALE
 
 
-class Frames(torch.utils.data.Dataset):
+class Frames(_Dataset):
     """(inputs, target) pairs as half-float tensors: (36, h, w) and (3, h, w) radiance."""
 
     def __init__(self, data_dir, names, h=288, w=512):
