@@ -20,7 +20,7 @@ except ImportError:
 
 from . import constants as K
 
-CHANNELS = 36
+CHANNELS = 40
 # radiance is clamped here for the targets (reflections of the light itself reach thousands)
 MAX_RADIANCE = 64.0
 
@@ -112,7 +112,7 @@ def radiance_from_target(y):
 
 
 class Frames(_Dataset):
-    """(inputs, target) pairs as half-float tensors: (36, h, w) and (3, h, w) radiance."""
+    """(inputs, target) pairs as half-float tensors: (40, h, w) and (3, h, w) radiance."""
 
     def __init__(self, data_dir, names, h=288, w=512):
         self.data_dir, self.names, self.h, self.w = data_dir, names, h, w

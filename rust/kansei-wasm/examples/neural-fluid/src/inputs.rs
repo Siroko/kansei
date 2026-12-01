@@ -283,6 +283,13 @@ impl Inputs {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn channels_match_the_python_side() {
+        let py = include_str!("../training/nf/data.py");
+        let line = py.lines().find(|l| l.starts_with("CHANNELS = ")).expect("CHANNELS in data.py");
+        assert_eq!(line["CHANNELS = ".len()..].trim().parse::<usize>().unwrap(), super::CHANNELS);
+    }
+
+    #[test]
     fn pack_wgsl_is_valid() {
         let code = super::pack_wgsl();
         let module = naga::front::wgsl::parse_str(&code).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&code)));

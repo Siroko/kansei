@@ -17,7 +17,7 @@ from nf.display import display, srgb  # noqa: E402
 
 def unlit(x):
     """The page's unlit view (src/view.rs): albedo (the sky dark), the water's normals over it."""
-    geo = x[3] > 0.5
+    geo = x[8:13].sum(0) > 0.5
     base = np.where(geo[..., None], x[13:16].transpose(1, 2, 0), np.array([0.03, 0.035, 0.045]))
     water = x[16] > 0.5
     n = x[17:20].transpose(1, 2, 0)
