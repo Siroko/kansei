@@ -1,12 +1,15 @@
 //! The native runner.
 //!
 //! ```text
-//! cargo run --release --bin native -- [--weights www/weights/neural_fluid.nfw] [--stills www/stills] [--res 288]
+//! cargo run --release --bin native -- [--weights www/weights/neural_fluid.nfw] [--stills www/stills] [--res 288] [--sponza <dir>]
 //! cargo run --release --bin native -- --dump <dir> [--episodes N] [--start E] [--frames K] [--seed S]
 //! cargo run --release --bin native -- --sequence <dir> [--seconds 12] [--fps 5] [--from 0]
 //! cargo run --release --bin native -- --eval <sequence dir> --out <dir> [--weights <file>]
 //! cargo run --release --bin native -- --bench [--weights <file>] [--sizes 512x288,768x432,1024x576] [--display 1920x1080] [--frames 200]
 //! ```
+//!
+//! Every mode takes `--sponza <dir>`: the Khronos glTF sample assets' `Models/Sponza/glTF`, the
+//! atrium the pool stands in (without it, a plain floor).
 //!
 //! With no mode it opens a window: the live scene, drag to orbit, wheel to zoom; `N`, `U` and
 //! `R` show the network's frame, its unlit inputs and (on a still) the Cycles reference; the
@@ -39,6 +42,7 @@ use kansei_core::renderers::{Renderer, RendererConfig};
 use kansei_core::math::Vec4;
 use kansei_wasm_neural_fluid::inputs::{CHANNELS, GROUPS};
 use kansei_wasm_neural_fluid::scene::*;
+use kansei_wasm_neural_fluid::sponza::Sponza;
 use kansei_wasm_neural_fluid::unet::Network;
 use kansei_wasm_neural_fluid::view::Mode;
 use kansei_wasm_neural_fluid::{camera, f16_bits, world, Lab, NeuralFluid, Still};
@@ -116,9 +120,10 @@ fn run(lab: &mut Lab, renderer: &Renderer, script: &Script, seconds: f32) {
     }
 }
 
-/// The camera of the held-out sequence at time `t`: a slow orbit, rising and falling.
+/// The camera of the held-out sequence at time `t`: from the nave's +x end, swinging a little
+/// from side to side, rising and falling.
 pub fn sequence_view(t: f32) -> View {
-    View::orbit(0.6 + 0.09 * t, 0.78 + 0.22 * (0.21 * t).sin(), 3.5 + 0.5 * (0.13 * t).cos())
+    View::orbit(0.3 * (0.1 * t).sin(), 0.75 + 0.25 * (0.15 * t).sin(), 4.4 + 0.8 * (0.12 * t).cos()).in_nave()
 }
 
 /// The held-out test sequence: the example's own scene (`Script::demo`), its water run for 4 s,
@@ -129,10 +134,11 @@ fn sequence() {
     let fps = arg("--fps").unwrap_or(5.0f32);
     let start = arg("--from").unwrap_or(0.0f32);
     std::fs::create_dir_all(dir.join("frames")).unwrap();
-    world::export_meshes(&dir.join("meshes")).unwrap();
     let (w, h) = (NET_WIDTH, NET_HEIGHT);
     let mut renderer = headless(w, h);
-    let mut lab = Lab::new(&renderer, w, h);
+    let (sponza, sponza_dir) = load_sponza();
+    let mut lab = Lab::new(&renderer, w, h, sponza);
+    world::export_meshes(&dir.join("meshes"), lab.world.sponza().map(|s| (s, sponza_dir.as_path()))).unwrap();
     lab.inputs.set_normalisation(renderer.queue(), &[0.0; CHANNELS], &[1.0; CHANNELS]);
     let mut cam = camera(w as f32 / h as f32);
     let script = Script::demo();
@@ -160,10 +166,11 @@ fn dump() {
     let frames = arg("--frames").unwrap_or(6usize);
     let seed = arg("--seed").unwrap_or(1u64);
     std::fs::create_dir_all(dir.join("frames")).unwrap();
-    world::export_meshes(&dir.join("meshes")).unwrap();
     let (w, h) = (NET_WIDTH, NET_HEIGHT);
     let mut renderer = headless(w, h);
-    let mut lab = Lab::new(&renderer, w, h);
+    let (sponza, sponza_dir) = load_sponza();
+    let mut lab = Lab::new(&renderer, w, h, sponza);
+    world::export_meshes(&dir.join("meshes"), lab.world.sponza().map(|s| (s, sponza_dir.as_path()))).unwrap();
     lab.inputs.set_normalisation(renderer.queue(), &[0.0; CHANNELS], &[1.0; CHANNELS]);
     let mut cam = camera(w as f32 / h as f32);
     let t0 = std::time::Instant::now();
@@ -189,6 +196,23 @@ fn dump() {
     }
     std::mem::forget(renderer);
     std::process::exit(0);
+}
+
+/// Sponza from `--sponza <dir>` (the Khronos glTF sample's `Models/Sponza/glTF`), or none: the
+/// pool on a plain floor.
+fn load_sponza() -> (Option<Sponza>, PathBuf) {
+    let Some(dir) = arg::<String>("--sponza").map(PathBuf::from) else {
+        eprintln!("no --sponza <dir>: the pool on a plain floor");
+        return (None, PathBuf::new());
+    };
+    let t = std::time::Instant::now();
+    match Sponza::load_dir(&dir) {
+        Ok(s) => {
+            eprintln!("Sponza: {} parts, {} triangles, {} textures ({:.1} s)", s.parts.len(), s.triangles(), s.textures.len(), t.elapsed().as_secs_f32());
+            (Some(s), dir)
+        }
+        Err(e) => panic!("Sponza: {e}"),
+    }
 }
 
 fn load_network() -> Option<Network> {
@@ -241,7 +265,7 @@ fn eval() {
     let network = load_network().expect("--eval needs weights");
     let (w, h) = (NET_WIDTH, NET_HEIGHT);
     let mut renderer = headless(w, h);
-    let mut app = NeuralFluid::new(&renderer, wgpu::TextureFormat::Rgba8Unorm, Some(network), w, h);
+    let mut app = NeuralFluid::new(&renderer, wgpu::TextureFormat::Rgba8Unorm, Some(network), w, h, load_sponza().0);
     let (_target, target_view) = offscreen(&renderer, w, h);
     let frames = dir.join("frames");
     let mut names: Vec<String> = std::fs::read_dir(&frames).unwrap().filter_map(|e| e.ok()?.file_name().into_string().ok()?.strip_suffix(".json").map(String::from)).collect();
@@ -282,7 +306,7 @@ fn bench() {
     let info = renderer.adapter_info().clone();
     renderer.set_profiling(true);
     let (_target, target_view) = offscreen(&renderer, display.0, display.1);
-    let mut apps: Vec<NeuralFluid> = sizes.iter().map(|&(w, h)| NeuralFluid::new(&renderer, wgpu::TextureFormat::Rgba8Unorm, network.clone(), w, h)).collect();
+    let mut apps: Vec<NeuralFluid> = sizes.iter().map(|&(w, h)| NeuralFluid::new(&renderer, wgpu::TextureFormat::Rgba8Unorm, network.clone(), w, h, load_sponza().0)).collect();
     let mut wall: Vec<Vec<f64>> = vec![Vec::new(); sizes.len()];
     let mut passes: Vec<Vec<Vec<f64>>> = vec![vec![Vec::new(); BENCH_PASSES.len()]; sizes.len()];
     let mut spans: Vec<Vec<f64>> = vec![Vec::new(); sizes.len()];
@@ -388,10 +412,10 @@ mod window {
             println!("adapter: {} ({:?})", info.name, info.backend);
             renderer.set_profiling(true);
             let (w, h) = net_size(size.width, size.height);
-            let app = NeuralFluid::new(&renderer, renderer.presentation_format(), load_network(), w, h);
+            let app = NeuralFluid::new(&renderer, renderer.presentation_format(), load_network(), w, h, load_sponza().0);
             let stills: Vec<String> = std::fs::read(stills_dir().join("stills.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
             let now = std::time::Instant::now();
-            self.running = Some(Running { window, renderer, app, azimuth: 0.9, elevation: 0.8, distance: 3.7, stills, still: None, last: now, frames: 0, since: now });
+            self.running = Some(Running { window, renderer, app, azimuth: std::f32::consts::FRAC_PI_2, elevation: 0.75, distance: 4.4, stills, still: None, last: now, frames: 0, since: now });
         }
 
         fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -451,7 +475,7 @@ mod window {
                     r.app.advance(&r.renderer, dt);
                     let t = ORBIT_TARGET;
                     let (az, el, d) = (r.azimuth, r.elevation, r.distance);
-                    let view = View { position: [t[0] + d * az.sin() * el.cos(), t[1] + d * el.sin(), t[2] + d * az.cos() * el.cos()], target: t };
+                    let view = View { position: [t[0] + d * az.sin() * el.cos(), t[1] + d * el.sin(), t[2] + d * az.cos() * el.cos()], target: t }.in_nave();
                     if let Some(surface) = r.renderer.acquire_surface_texture() {
                         let out = surface.texture.create_view(&Default::default());
                         r.app.render(&mut r.renderer, view, &out);

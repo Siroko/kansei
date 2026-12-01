@@ -2,12 +2,14 @@
 //! runner and the training data's dump, and written to JSON for Blender (`training/blender`).
 //!
 //! Metres, y up, the still water at y = 0. A pool of dark mosaic tiles (its inside spans
-//! `POOL_HALF` round the origin, its floor at `POOL_FLOOR`) framed by a stone coping, in a deck of
-//! stone pavers walled round at `DECK_HALF`, a lawn beyond. Bodies, in the water and on the deck
-//! or on stone plinths, are ice and glass (crystals, clusters, gems, chunks), polished metal
-//! (spheres, rings, a torus-knot sculpture) and clay. One key light, a small sphere a few metres
-//! off like a low sun, throws their shadows and caustics; a sunset sky fills (the reference's
-//! HDR environment: Kansei and the network know only that it is always the same).
+//! `POOL_HALF` round the origin, its floor at `POOL_FLOOR`), a raised basin with a stone rim, in
+//! the middle of the Sponza atrium's nave (`sponza`): the nave runs along x, its floor at
+//! `FLOOR_Y`, walled by the arcades' columns and banners at about `NAVE_HALF[1]` either side, open
+//! to the sky. Bodies, in the water and on the nave's floor or on stone plinths, are ice and glass
+//! (crystals, clusters, gems, chunks, the Stanford dragon), polished metal (spheres, rings, a
+//! torus-knot sculpture) and clay. One key light, a small sphere far off like the sun, comes in
+//! through the open roof and throws their shadows and caustics; a sunset sky fills (the
+//! reference's HDR environment: Kansei and the network know only that it is always the same).
 //!
 //! Bodies move on sine paths ([`Motion`]), the key light round the scene ([`LightPath`]); a
 //! [`Script`] is a set of both, fixed for the demo ([`Script::demo`]) or drawn at random around
@@ -20,18 +22,21 @@ use serde::{Deserialize, Serialize};
 pub const POOL_HALF: [f32; 2] = [1.2, 0.8];
 /// The pool's floor (m).
 pub const POOL_FLOOR: f32 = -0.45;
-/// The pool's tiles reach up to here; the coping's stone lip goes on up to `COPING_TOP`.
+/// The pool's tiles reach up to here; the basin rim's stone lip goes on up to `COPING_TOP`.
 pub const TILE_TOP: f32 = 0.04;
-/// The coping round the pool: its width and its top (m).
+/// The basin's rim: its width and its top (m); its outer walls go down to the floor.
 pub const COPING_WIDTH: f32 = 0.22;
 pub const COPING_TOP: f32 = 0.09;
-/// The deck of pavers round it (m), out to the low wall at `DECK_HALF`.
-pub const DECK_HEIGHT: f32 = 0.06;
-pub const DECK_HALF: f32 = 6.0;
-pub const WALL_THICKNESS: f32 = 0.3;
-pub const WALL_TOP: f32 = 0.9;
-/// The lawn beyond the wall reaches this far.
-pub const GROUND_HALF: f32 = 40.0;
+/// The nave's floor round the basin (m).
+pub const FLOOR_Y: f32 = -0.5;
+/// Sponza's place: added to the glTF's positions (after its scale), so the nave's floor is at
+/// `FLOOR_Y` and the nave is centred on the pool along x.
+pub const SPONZA_OFFSET: [f32; 3] = [0.5, -0.48, 0.3];
+/// The nave's free floor round the pool: half its length along x and its width along z (m)
+/// between the arcades' banners.
+pub const NAVE_HALF: [f32; 2] = [7.5, 1.9];
+/// The camera keeps this far from the nave's middle along z (inside the banners).
+pub const CAMERA_Z_LIMIT: f32 = 1.45;
 /// The water's grid: vertices along x and z, a centimetre apart, over the pool's inside.
 pub const GRID: [u32; 2] = [241, 161];
 /// The network's resolution (16:9); its inputs are rendered at this size.
@@ -49,31 +54,23 @@ pub const MOSAIC_GROUT: f32 = 0.0035;
 pub const TILE_COLOR: [f32; 3] = [0.03, 0.14, 0.17];
 pub const GROUT_COLOR: [f32; 3] = [0.28, 0.31, 0.31];
 pub const TILE_VARIATION: f32 = 0.15;
-/// The deck's pavers: a running bond of slabs `PAVER` (m, along x and z), their joints'
-/// half-width, colours and variation.
-pub const PAVER: [f32; 2] = [0.6, 0.3];
-pub const PAVER_JOINT: f32 = 0.004;
-pub const PAVER_COLOR: [f32; 3] = [0.34, 0.3, 0.25];
-pub const JOINT_COLOR: [f32; 3] = [0.13, 0.12, 0.11];
-pub const PAVER_VARIATION: f32 = 0.12;
 pub const COPING_COLOR: [f32; 3] = [0.5, 0.47, 0.42];
-pub const WALL_COLOR: [f32; 3] = [0.32, 0.3, 0.28];
-pub const GROUND_COLOR: [f32; 3] = [0.1, 0.16, 0.06];
 
 /// The camera orbit's range: elevation (radians) and distance (m) round `ORBIT_TARGET`.
-pub const ELEVATION: [f32; 2] = [0.38, 1.25];
-pub const DISTANCE: [f32; 2] = [2.6, 5.2];
-pub const ORBIT_TARGET: [f32; 3] = [0.0, -0.05, 0.0];
+pub const ELEVATION: [f32; 2] = [0.33, 1.3];
+pub const DISTANCE: [f32; 2] = [2.6, 6.0];
+pub const ORBIT_TARGET: [f32; 3] = [0.0, -0.1, 0.0];
 
 /// What a pixel's surface is, as the network's one-hot inputs number them (0 is the sky): the
-/// pool's tiles, then every stone surface (deck, coping, wall, gravel, plinths).
+/// pool's tiles, then every other diffuse surface (the basin's rim, Sponza, plinths).
 pub const ID_TILES: u32 = 1;
 pub const ID_STONE: u32 = 2;
 
-/// How a stone surface is patterned (the input material's and Blender's node group's switch).
+/// How a surface's albedo is made (the input material's and Blender's switch): plain, the pool's
+/// mosaic, or a texture (Sponza's).
 pub const PATTERN_PLAIN: u32 = 0;
 pub const PATTERN_MOSAIC: u32 = 1;
-pub const PATTERN_PAVERS: u32 = 2;
+pub const PATTERN_TEXTURE: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -209,6 +206,13 @@ impl View {
         Self { position: (t + d * distance).to_array(), target: t.to_array() }
     }
 
+    /// The same view, the camera moved along z if need be to stay inside the nave's banners.
+    pub fn in_nave(mut self) -> Self {
+        self.position[2] = self.position[2].clamp(-CAMERA_Z_LIMIT, CAMERA_Z_LIMIT);
+        self.position[0] = self.position[0].clamp(-NAVE_HALF[0], NAVE_HALF[0]);
+        self
+    }
+
     /// The camera's world matrix (camera to world, looking down its -z with y up).
     pub fn camera_matrix(&self) -> Mat4 {
         Mat4::look_at_rh(Vec3::from(self.position), Vec3::from(self.target), Vec3::Y).inverse()
@@ -256,11 +260,18 @@ pub struct Actor {
 }
 
 /// The key light's path: `distance` from the origin, circling at `speed` (radians a second)
-/// from `azimuth`, its elevation swinging by `elevation_amp`; its size an angle, as a sun's.
+/// from `azimuth` and swinging by `azimuth_amp`, its elevation swinging by `elevation_amp`; its
+/// size an angle, as a sun's. It is far outside Sponza: it reaches the nave through the open roof
+/// when it is high, or low along the nave.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LightPath {
     pub azimuth: f32,
     pub speed: f32,
+    /// A swing of the azimuth (radians) at `azimuth_freq`.
+    #[serde(default)]
+    pub azimuth_amp: f32,
+    #[serde(default)]
+    pub azimuth_freq: f32,
     pub elevation: f32,
     pub elevation_amp: f32,
     pub elevation_freq: f32,
@@ -271,7 +282,7 @@ pub struct LightPath {
 
 impl LightPath {
     pub fn at(&self, t: f32) -> Light {
-        let a = self.azimuth + self.speed * t;
+        let a = self.azimuth + self.speed * t + self.azimuth_amp * (self.azimuth_freq * t).sin();
         let e = self.elevation + self.elevation_amp * (self.elevation_freq * t).sin();
         let d = self.distance;
         Light { position: [d * e.cos() * a.cos(), d * e.sin(), d * e.cos() * a.sin()], radius: d * self.angle.tan() }
@@ -322,78 +333,82 @@ impl Script {
         Frame { time: t, view, light: self.light.at(t), bodies: self.bodies(t) }
     }
 
-    /// The example's scene. In the water: a polished gold Stanford dragon standing on the floor,
-    /// half out of the water; round it a chrome ball bobbing, a chunk of ice and two ice cubes
-    /// drifting, a copper ring riding the ripples, a glass ball dipping in and out. On the deck: a cluster of ice crystals and a polished torus knot on stone plinths, a
-    /// frosted gem and a lone crystal by the coping, terracotta and pale clay forms. The key light
-    /// circles slowly, low like an evening sun, so the shadows and caustics sweep round.
+    /// The example's scene, in Sponza's nave. Beside the basin at its -x end: a clear glass
+    /// Stanford dragon, the sun low along the nave behind it throwing its caustics onto the floor,
+    /// the basin's rim and the water, swinging slowly so they sweep. In the water: a chrome ball
+    /// bobbing, a chunk of ice and two ice cubes drifting, a gold ring riding the ripples, a glass
+    /// ball dipping in and out. Round the basin: a polished torus knot and a cluster of ice
+    /// crystals on stone plinths, a frosted gem and a lone crystal along its sides, terracotta and
+    /// pale clay forms.
     pub fn demo() -> Self {
         let a = |body: Body, motion: Motion| Actor { body, motion };
         let still = Motion::still;
+        let f = FLOOR_Y;
         let actors = vec![
-            // the centrepiece: a polished gold Stanford dragon standing on the pool's floor, its
-            // back and head out of the water
-            a(body(Shape::Dragon, Finish::Metal, GOLD, 0.08, 1.5, [0.5; 3]), still([-0.15, POOL_FLOOR + 0.5 * DRAGON_HALF_HEIGHT, 0.0], [0.0, 0.35, 0.0])),
-            // round it on the water: a chrome ball, a chunk of ice, a copper ring, a glass ball
-            // dipping in and out, two ice cubes
-            a(body(Shape::Sphere, Finish::Metal, CHROME, 0.03, 1.5, [0.13; 3]), Motion { base: [0.0, 0.0, 0.6], amp: [0.75, 0.1, 0.05], freq: [0.23, 0.83, 0.47], phase: [0.0, 0.4, 1.2], rot0: [0.0; 3], spin: [0.0; 3] }),
-            a(body(Shape::Chunk, Finish::Glass, ICE.0, 0.03, ICE.1, [0.15, 0.11, 0.13]), Motion { base: [0.1, 0.02, -0.6], amp: [0.7, 0.03, 0.04], freq: [0.19, 1.1, 0.29], phase: [2.0, 0.0, 0.3], rot0: [0.2, 0.0, 0.1], spin: [0.0, 0.3, 0.0] }),
-            a(body(Shape::Torus, Finish::Metal, COPPER, 0.1, 1.5, [0.1; 3]), Motion { base: [0.88, 0.01, -0.05], amp: [0.08, 0.02, 0.3], freq: [0.31, 1.3, 0.27], phase: [1.0, 0.0, 2.2], rot0: [0.12, 0.0, 0.0], spin: [0.0, 0.35, 0.0] }),
-            a(body(Shape::Sphere, Finish::Glass, GLASS.0, 0.0, GLASS.1, [0.1; 3]), Motion { base: [-0.95, -0.05, -0.35], amp: [0.1, 0.18, 0.2], freq: [0.4, 0.6, 0.5], phase: [0.5, 2.0, 0.0], rot0: [0.0; 3], spin: [0.0; 3] }),
-            a(body(Shape::Box, Finish::Glass, ICE.0, 0.05, ICE.1, [0.09, 0.08, 0.09]), Motion { base: [-0.6, 0.01, 0.55], amp: [0.4, 0.012, 0.12], freq: [0.17, 1.4, 0.23], phase: [0.3, 0.0, 1.0], rot0: [0.1, 0.4, 0.05], spin: [0.0, -0.25, 0.0] }),
-            a(body(Shape::Box, Finish::Glass, ICE.0, 0.05, ICE.1, [0.07, 0.065, 0.075]), Motion { base: [0.65, 0.01, 0.45], amp: [0.25, 0.01, 0.2], freq: [0.21, 1.7, 0.19], phase: [2.4, 1.0, 0.2], rot0: [0.08, 1.1, -0.06], spin: [0.0, 0.3, 0.0] }),
-            // the deck, by the +x end: a plinth with an ice cluster on it
-            a(body(Shape::Box, Finish::Stone, PLINTH, 0.0, 1.5, [0.5, 0.45, 0.5]), still([1.95, DECK_HEIGHT + 0.225, -0.55], [0.0, 0.3, 0.0])),
-            a(body(Shape::Cluster, Finish::Glass, ICE.0, 0.02, ICE.1, [0.26; 3]), Motion { base: [1.95, DECK_HEIGHT + 0.45 + 0.26, -0.55], amp: [0.0; 3], freq: [0.0; 3], phase: [0.0; 3], rot0: [0.0, 0.0, 0.0], spin: [0.0, 0.12, 0.0] }),
-            // by the -x end: a plinth with a turning chrome torus knot
-            a(body(Shape::Box, Finish::Stone, PLINTH, 0.0, 1.5, [0.45, 0.6, 0.45]), still([-2.0, DECK_HEIGHT + 0.3, 0.45], [0.0, -0.2, 0.0])),
-            a(body(Shape::Knot, Finish::Metal, CHROME, 0.04, 1.5, [0.28; 3]), Motion { base: [-2.0, DECK_HEIGHT + 0.6 + 0.34, 0.45], amp: [0.0; 3], freq: [0.0; 3], phase: [0.0; 3], rot0: [0.4, 0.0, 0.0], spin: [0.0, 0.4, 0.0] }),
-            // by the coping: a frosted gem and a lone crystal
-            a(body(Shape::Gem, Finish::Glass, GLASS.0, 0.12, GLASS.1, [0.14; 3]), still([0.5, DECK_HEIGHT + 0.12, 1.25], [0.3, 0.5, 0.2])),
-            a(body(Shape::Crystal, Finish::Glass, ICE.0, 0.0, ICE.1, [0.22, 0.3, 0.22]), still([-0.6, DECK_HEIGHT + 0.3, -1.3], [0.12, 0.4, -0.1])),
+            // the centrepiece: the glass dragon on the floor beside the basin, side on to the
+            // nave
+            a(body(Shape::Dragon, Finish::Glass, GLASS.0, 0.0, GLASS.1, [0.62; 3]), still([-1.78, f + DRAGON_HALF_HEIGHT * 0.62, 0.0], [0.0, 1.45, 0.0])),
+            // in the water: a chrome ball, a chunk of ice, a gold ring, a glass ball dipping in
+            // and out, two ice cubes
+            a(body(Shape::Sphere, Finish::Metal, CHROME, 0.03, 1.5, [0.14; 3]), Motion { base: [0.25, 0.0, 0.15], amp: [0.6, 0.12, 0.35], freq: [0.27, 0.83, 0.41], phase: [0.0, 0.4, 1.2], rot0: [0.0; 3], spin: [0.0; 3] }),
+            a(body(Shape::Chunk, Finish::Glass, ICE.0, 0.03, ICE.1, [0.16, 0.12, 0.14]), Motion { base: [-0.45, 0.02, -0.3], amp: [0.35, 0.03, 0.3], freq: [0.21, 1.1, 0.29], phase: [2.0, 0.0, 0.3], rot0: [0.2, 0.0, 0.1], spin: [0.0, 0.3, 0.0] }),
+            a(body(Shape::Torus, Finish::Metal, GOLD, 0.1, 1.5, [0.11; 3]), Motion { base: [0.55, 0.01, -0.45], amp: [0.4, 0.02, 0.12], freq: [0.19, 1.3, 0.37], phase: [1.0, 0.0, 2.2], rot0: [0.12, 0.0, 0.0], spin: [0.0, 0.35, 0.0] }),
+            a(body(Shape::Sphere, Finish::Glass, GLASS.0, 0.0, GLASS.1, [0.1; 3]), Motion { base: [-0.8, -0.05, 0.45], amp: [0.15, 0.18, 0.12], freq: [0.4, 0.6, 0.5], phase: [0.5, 2.0, 0.0], rot0: [0.0; 3], spin: [0.0; 3] }),
+            a(body(Shape::Box, Finish::Glass, ICE.0, 0.05, ICE.1, [0.09, 0.08, 0.09]), Motion { base: [-0.1, 0.01, 0.55], amp: [0.5, 0.012, 0.12], freq: [0.17, 1.4, 0.23], phase: [0.3, 0.0, 1.0], rot0: [0.1, 0.4, 0.05], spin: [0.0, -0.25, 0.0] }),
+            a(body(Shape::Box, Finish::Glass, ICE.0, 0.05, ICE.1, [0.07, 0.065, 0.075]), Motion { base: [0.75, 0.01, 0.3], amp: [0.25, 0.01, 0.25], freq: [0.21, 1.7, 0.19], phase: [2.4, 1.0, 0.2], rot0: [0.08, 1.1, -0.06], spin: [0.0, 0.3, 0.0] }),
+            // past the basin's +x end: plinths with a turning chrome torus knot and an ice cluster
+            a(body(Shape::Box, Finish::Stone, PLINTH, 0.0, 1.5, [0.45, 0.7, 0.45]), still([2.35, f + 0.35, -0.85], [0.0, 0.3, 0.0])),
+            a(body(Shape::Knot, Finish::Metal, CHROME, 0.04, 1.5, [0.28; 3]), Motion { base: [2.35, f + 0.7 + 0.34, -0.85], amp: [0.0; 3], freq: [0.0; 3], phase: [0.0; 3], rot0: [0.4, 0.0, 0.0], spin: [0.0, 0.4, 0.0] }),
+            a(body(Shape::Box, Finish::Stone, PLINTH, 0.0, 1.5, [0.5, 0.55, 0.5]), still([2.45, f + 0.275, 0.9], [0.0, -0.2, 0.0])),
+            a(body(Shape::Cluster, Finish::Glass, ICE.0, 0.02, ICE.1, [0.26; 3]), Motion { base: [2.45, f + 0.55 + 0.26, 0.9], amp: [0.0; 3], freq: [0.0; 3], phase: [0.0; 3], rot0: [0.0, 0.0, 0.0], spin: [0.0, 0.12, 0.0] }),
+            // along the basin's sides: a frosted gem and a lone crystal
+            a(body(Shape::Gem, Finish::Glass, GLASS.0, 0.12, GLASS.1, [0.14; 3]), still([0.35, f + 0.14, 1.42], [0.3, 0.5, 0.2])),
+            a(body(Shape::Crystal, Finish::Glass, ICE.0, 0.0, ICE.1, [0.22, 0.3, 0.22]), still([-0.4, f + 0.3, -1.42], [0.12, 0.4, -0.1])),
             // clay forms
-            a(body(Shape::Capsule, Finish::Clay, TERRACOTTA, 0.0, 1.5, [0.16, 0.16, 0.16]), still([1.5, DECK_HEIGHT + 0.08, 1.05], [0.0, 0.7, 1.5708])),
-            a(body(Shape::Sphere, Finish::Clay, [0.78, 0.74, 0.68], 0.0, 1.5, [0.13; 3]), still([-1.75, DECK_HEIGHT + 0.13, -0.95], [0.0; 3])),
-            a(body(Shape::Sphere, Finish::Clay, TERRACOTTA, 0.0, 1.5, [0.08; 3]), still([-1.5, DECK_HEIGHT + 0.08, -1.2], [0.0; 3])),
+            a(body(Shape::Capsule, Finish::Clay, TERRACOTTA, 0.0, 1.5, [0.16, 0.16, 0.16]), still([3.4, f + 0.08, 0.25], [0.0, 0.7, 1.5708])),
+            a(body(Shape::Sphere, Finish::Clay, [0.78, 0.74, 0.68], 0.0, 1.5, [0.13; 3]), still([3.3, f + 0.13, -0.45], [0.0; 3])),
+            a(body(Shape::Sphere, Finish::Clay, TERRACOTTA, 0.0, 1.5, [0.08; 3]), still([3.6, f + 0.08, -0.2], [0.0; 3])),
         ];
-        let light = LightPath { azimuth: 0.4, speed: 0.06, elevation: 0.72, elevation_amp: 0.15, elevation_freq: 0.11, distance: 7.0, angle: 0.009 };
+        // the sun high from -x, along the nave behind the dragon, through the open roof (lower,
+        // the roof's end shades the dragon)
+        let light = LightPath { azimuth: std::f32::consts::PI, speed: 0.0, azimuth_amp: 0.1, azimuth_freq: 0.12, elevation: 1.2, elevation_amp: 0.05, elevation_freq: 0.09, distance: 30.0, angle: 0.008 };
         Self { actors, light, drops: 16.0, drop_strength: 0.7 }
     }
 
     /// A Stanford dragon for a random scene: polished metal, ice or glass, or clay; standing on
-    /// the pool's floor (its back out of the water or all under it) or on the deck by the pool.
+    /// the pool's floor (its back out of the water or all under it) or on the nave's floor
+    /// beside the basin.
     fn random_dragon(rng: &mut Rng) -> Actor {
-        let (finish, color, roughness, ior) = match rng.weighted(&[0.5, 0.3, 0.2]) {
+        let (finish, color, roughness, ior) = match rng.weighted(&[0.45, 0.35, 0.2]) {
             0 => (Finish::Metal, [GOLD, CHROME, COPPER, [0.75, 0.76, 0.78]][rng.below(4)], rng.range(0.03, 0.2), 1.5),
             1 => {
-                let (tint, ior) = if rng.chance(0.6) { ICE } else { GLASS };
+                let (tint, ior) = if rng.chance(0.5) { ICE } else { GLASS };
                 (Finish::Glass, tint, if rng.chance(0.3) { rng.range(0.05, 0.15) } else { rng.range(0.0, 0.03) }, ior)
             }
             _ => (Finish::Clay, [TERRACOTTA, [0.78, 0.74, 0.68], [0.3, 0.32, 0.36]][rng.below(3)], 1.0, 1.5),
         };
-        let yaw = rng.range(0.0, std::f32::consts::TAU);
-        let (scale, at) = if rng.chance(0.4) {
+        let (scale, at, yaw) = if rng.chance(0.3) {
             let s = rng.range(0.3, 0.55);
-            (s, [rng.range(-0.3, 0.3), POOL_FLOOR + DRAGON_HALF_HEIGHT * s, rng.range(-0.15, 0.15)])
+            (s, [rng.range(-0.3, 0.3), POOL_FLOOR + DRAGON_HALF_HEIGHT * s, rng.range(-0.15, 0.15)], rng.range(0.0, std::f32::consts::TAU))
         } else {
-            let s = rng.range(0.2, 0.45);
-            let edge = [POOL_HALF[0] + COPING_WIDTH + s + 0.1, POOL_HALF[1] + COPING_WIDTH + s + 0.1];
-            let (x, z) = match rng.below(4) {
-                0 => (edge[0] + rng.range(0.0, 0.8), rng.range(-1.0, 1.0)),
-                1 => (-edge[0] - rng.range(0.0, 0.8), rng.range(-1.0, 1.0)),
-                2 => (rng.range(-1.5, 1.5), edge[1] + rng.range(0.0, 0.8)),
-                _ => (rng.range(-1.5, 1.5), -edge[1] - rng.range(0.0, 0.8)),
-            };
-            (s, [x, DECK_HEIGHT + DRAGON_HALF_HEIGHT * s, z])
+            // beside the basin along the nave, side on or end on
+            let s = rng.range(0.3, 0.7);
+            let side = if rng.chance(0.5) { 1.0 } else { -1.0 };
+            let x = side * (POOL_HALF[0] + COPING_WIDTH + 0.45 * s + rng.range(0.05, 3.0));
+            let z = rng.range(-1.0, 1.0) * (NAVE_HALF[1] - 0.2 - s).max(0.0);
+            let yaw = if rng.chance(0.6) { 1.5708 + rng.range(-0.4, 0.4) } else { rng.range(0.0, std::f32::consts::TAU) };
+            (s, [x, FLOOR_Y + DRAGON_HALF_HEIGHT * s, z], yaw)
         };
-        let spin = if rng.chance(0.3) { rng.range(-0.3, 0.3) } else { 0.0 };
+        let spin = if rng.chance(0.2) { rng.range(-0.3, 0.3) } else { 0.0 };
         Actor { body: body(Shape::Dragon, finish, color, roughness, ior, [scale; 3]), motion: Motion { spin: [0.0, spin, 0.0], ..Motion::still(at, [0.0, yaw, 0.0]) } }
     }
 
     /// A random scene around the demo's look for the training data: zero to four bodies in the
-    /// water (floating, bobbing, sinking or resting on its floor), one to eight on the deck (on
-    /// it, on stone plinths or over it), each ice or glass, metal or clay, of any shape and size;
-    /// the key light anywhere round the scene, low or high, near or far, sharp or soft.
+    /// water (floating, bobbing, sinking or resting on its floor), two to nine on the nave's floor
+    /// (on it, on stone plinths or over it), each ice or glass, metal or clay, of any shape and
+    /// size, and a dragon in 45% of them; the sun mostly along the nave or high overhead (onto the
+    /// pool through the open roof), sometimes elsewhere (the pool in the arcades' shadow), sharp or
+    /// soft.
     pub fn random(rng: &mut Rng) -> Self {
         let mut actors = Vec::new();
         if rng.chance(0.45) {
@@ -467,22 +482,22 @@ impl Script {
                     spin: [0.0, spin, 0.0],
                 }
             } else {
-                // round the pool, within a metre and a half or so of the coping
+                // on the nave's floor round the basin, between the banners
                 let edge = [POOL_HALF[0] + COPING_WIDTH, POOL_HALF[1] + COPING_WIDTH];
                 let (bx, bz) = loop {
-                    let x = rng.range(-edge[0] - 1.7, edge[0] + 1.7);
-                    let z = rng.range(-edge[1] - 1.5, edge[1] + 1.5);
+                    let x = rng.range(-4.5, 4.5);
+                    let z = rng.range(-1.0, 1.0) * (NAVE_HALF[1] - 0.15 - hw).max(0.05);
                     if x.abs() > edge[0] + hw + 0.03 || z.abs() > edge[1] + hw + 0.03 {
                         break (x, z);
                     }
                 };
-                let mut base_y = DECK_HEIGHT;
-                if rng.chance(0.4) && actors.len() + 1 < MAX_ACTORS {
+                let mut base_y = FLOOR_Y;
+                if rng.chance(0.45) && actors.len() + 1 < MAX_ACTORS {
                     // a plinth under it
                     let w = (2.0 * hw + rng.range(0.1, 0.35)).max(0.3);
-                    let h = rng.range(0.15, 0.75);
+                    let h = rng.range(0.2, 0.9);
                     let plinth = body(Shape::Box, Finish::Stone, [PLINTH[0] * rng.range(0.8, 1.1), PLINTH[1] * rng.range(0.8, 1.1), PLINTH[2] * rng.range(0.8, 1.1)], 1.0, 1.5, [w, h, w * rng.range(0.8, 1.2)]);
-                    actors.push(Actor { body: plinth, motion: Motion::still([bx, DECK_HEIGHT + 0.5 * h, bz], [0.0, rng.range(0.0, 6.3), 0.0]) });
+                    actors.push(Actor { body: plinth, motion: Motion::still([bx, FLOOR_Y + 0.5 * h, bz], [0.0, rng.range(0.0, 6.3), 0.0]) });
                     base_y += h;
                 }
                 let lift = if rng.chance(0.2) { rng.range(0.05, 0.6) } else { 0.0 };
@@ -498,30 +513,42 @@ impl Script {
             };
             actors.push(Actor { body: body(shape, finish, color, roughness, ior, scale), motion });
         }
+        let along = rng.chance(0.65);
+        let (azimuth, elevation) = if along {
+            (if rng.chance(0.5) { 0.0 } else { std::f32::consts::PI } + rng.range(-0.35, 0.35), rng.range(0.8, 1.45))
+        } else if rng.chance(0.6) {
+            (rng.range(0.0, std::f32::consts::TAU), rng.range(1.2, 1.55))
+        } else {
+            (rng.range(0.0, std::f32::consts::TAU), rng.range(0.45, 1.2))
+        };
         let light = LightPath {
-            azimuth: rng.range(0.0, std::f32::consts::TAU),
-            speed: if rng.chance(0.6) { rng.range(-0.12, 0.12) } else { 0.0 },
-            elevation: rng.range(0.42, 1.3),
-            elevation_amp: rng.range(0.0, 0.15),
+            azimuth,
+            speed: if rng.chance(0.3) { rng.range(-0.03, 0.03) } else { 0.0 },
+            azimuth_amp: rng.range(0.0, 0.15),
+            azimuth_freq: rng.range(0.05, 0.2),
+            elevation,
+            elevation_amp: rng.range(0.0, 0.08),
             elevation_freq: rng.range(0.05, 0.3),
-            distance: rng.range(3.0, 9.0),
-            angle: rng.range(0.004f32.ln(), 0.05f32.ln()).exp(),
+            distance: rng.range(25.0, 40.0),
+            angle: rng.range(0.004f32.ln(), 0.03f32.ln()).exp(),
         };
         let (drops, drop_strength) = if rng.chance(0.85) { (rng.range(1.0f32.ln(), 40.0f32.ln()).exp(), rng.range(0.4, 1.0)) } else { (0.0, 0.0) };
         Self { actors, light, drops, drop_strength }
     }
 }
 
-/// A random camera on the orbit (the demo's range, a little wider), its target jittered.
+/// A random camera in the nave: mostly from along it (either end), at the demo's range of
+/// elevations and distances (a little wider), its target jittered, kept inside the banners.
 pub fn random_view(rng: &mut Rng) -> View {
-    let mut v = View::orbit(rng.range(0.0, std::f32::consts::TAU), rng.range(ELEVATION[0] - 0.04, ELEVATION[1] + 0.05), rng.range(DISTANCE[0] - 0.2, DISTANCE[1] + 0.3));
-    let (dx, dz) = (rng.range(-0.9, 0.9), rng.range(-0.6, 0.6));
+    let azimuth = if rng.chance(0.5) { 0.0 } else { std::f32::consts::PI } + rng.range(-0.6, 0.6);
+    let mut v = View::orbit(azimuth, rng.range(ELEVATION[0] - 0.03, ELEVATION[1] + 0.05), rng.range(DISTANCE[0] - 0.2, DISTANCE[1] + 0.3));
+    let (dx, dz) = (rng.range(-1.5, 1.5), rng.range(-0.35, 0.35));
     for (k, d) in [(0, dx), (2, dz)] {
         v.target[k] += d;
         v.position[k] += d;
     }
-    v.target[1] += rng.range(-0.1, 0.15);
-    v
+    v.target[1] += rng.range(-0.15, 0.2);
+    v.in_nave()
 }
 
 /// A small deterministic generator (SplitMix64): the same seed gives the same training set on
@@ -601,14 +628,8 @@ mod tests {
         assert_eq!(value("TILE_COLOR"), TILE_COLOR);
         assert_eq!(value("GROUT_COLOR"), GROUT_COLOR);
         assert_eq!(value("TILE_VARIATION"), [TILE_VARIATION]);
-        assert_eq!(value("PAVER"), PAVER);
-        assert_eq!(value("PAVER_JOINT"), [PAVER_JOINT]);
-        assert_eq!(value("PAVER_COLOR"), PAVER_COLOR);
-        assert_eq!(value("JOINT_COLOR"), JOINT_COLOR);
-        assert_eq!(value("PAVER_VARIATION"), [PAVER_VARIATION]);
         assert_eq!(value("COPING_COLOR"), COPING_COLOR);
-        assert_eq!(value("WALL_COLOR"), WALL_COLOR);
-        assert_eq!(value("GROUND_COLOR"), GROUND_COLOR);
+        assert_eq!(value("FLOOR_Y"), [FLOOR_Y]);
         assert_eq!(value("TORUS_TUBE"), [TORUS_TUBE]);
     }
 
@@ -621,10 +642,10 @@ mod tests {
             let s = Script::random(&mut rng);
             assert!(s.actors.len() <= MAX_ACTORS);
             let l = s.light.at(3.0);
-            assert!(l.position[1] > 0.5 && l.radius > 0.0 && l.radius <= 0.5);
+            assert!(l.position[1] > 5.0 && l.radius > 0.0 && l.radius <= 1.5);
             for a in &s.actors {
                 let p = a.motion.base;
-                assert!(p[0].abs() < DECK_HALF && p[2].abs() < DECK_HALF);
+                assert!(p[0].abs() < NAVE_HALF[0] && p[2].abs() < NAVE_HALF[1], "{p:?}");
             }
         }
     }

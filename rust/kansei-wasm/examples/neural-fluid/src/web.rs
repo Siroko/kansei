@@ -3,6 +3,7 @@
 //!
 //! Query parameters: `?mode=neural|unlit|reference`, `?res=<height>` (the network's rows, 288 by
 //! default, its width following the canvas), `?still=<name>`, `?orbit=0` (no slow orbit),
+//! `?sponza=<base URL>` (where Sponza's glTF is; the Khronos repository by default; `0` for none),
 //! `?perf=1` (Kansei's performance overlay).
 
 use std::cell::RefCell;
@@ -14,6 +15,7 @@ use kansei_wasm::{fetch_bytes, flag, param, param_or, set_text, Canvas};
 use wasm_bindgen::prelude::*;
 
 use crate::scene::{View, DISTANCE, ELEVATION, NET_HEIGHT, ORBIT_TARGET};
+use crate::sponza::{Sponza, SPONZA_URL};
 use crate::unet::Network;
 use crate::view::Mode;
 use crate::{NeuralFluid, Still};
@@ -91,9 +93,24 @@ pub async fn start(canvas_id: &str) -> Result<(), JsValue> {
             None
         }
     };
+    // Sponza, fetched (about 50 MB) and decoded before the scene starts
+    let sponza = match param("sponza").as_deref() {
+        Some("0") => None,
+        other => {
+            let base = other.unwrap_or(SPONZA_URL).to_string();
+            match Sponza::fetch(&base, &|m| set_text("hud", m)).await {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    log::error!("Sponza: {e}");
+                    set_text("hud", &format!("Sponza did not load ({e}): the pool on a plain floor"));
+                    None
+                }
+            }
+        }
+    };
     let rows = param_or("res", NET_HEIGHT);
     let (w, h) = net_size(canvas.size(), rows);
-    let mut app = NeuralFluid::new(&renderer, renderer.presentation_format(), network, w, h);
+    let mut app = NeuralFluid::new(&renderer, renderer.presentation_format(), network, w, h, sponza);
     if let Some(m) = param("mode").as_deref().and_then(Mode::parse) {
         app.mode = m;
     }
@@ -105,9 +122,10 @@ pub async fn start(canvas_id: &str) -> Result<(), JsValue> {
         });
     }
     let target = Vec3::new(ORBIT_TARGET[0], ORBIT_TARGET[1], ORBIT_TARGET[2]);
-    let mut controls = CameraControls::from_canvas(canvas.element(), target, 3.7);
-    controls.set_elevation(0.8);
-    controls.set_azimuth(0.9);
+    let mut controls = CameraControls::from_canvas(canvas.element(), target, 4.4);
+    controls.set_elevation(0.75);
+    // (the controls' azimuth runs from +z toward +x: this looks along the nave from its +x end)
+    controls.set_azimuth(std::f32::consts::FRAC_PI_2);
     let mut orbit = flag("orbit", true);
     renderer.set_profiling(true);
     let (mut frames, mut since, mut gpu) = (0u32, 0.0f64, None::<(f64, f64)>);
@@ -130,7 +148,8 @@ pub async fn start(canvas_id: &str) -> Result<(), JsValue> {
             orbit = false;
         }
         if orbit {
-            controls.set_azimuth(controls.azimuth() + 0.04 * frame.dt);
+            // a slow swing from side to side, from the nave's +x end
+            controls.set_azimuth(std::f32::consts::FRAC_PI_2 + 0.3 * (0.1 * frame.time as f32).sin());
         }
         controls.set_elevation(controls.elevation().clamp(ELEVATION[0], ELEVATION[1]));
         controls.radius = controls.radius.clamp(DISTANCE[0], DISTANCE[1]);
@@ -138,7 +157,8 @@ pub async fn start(canvas_id: &str) -> Result<(), JsValue> {
         let view = View {
             position: [target.x + r * az.sin() * el.cos(), target.y + r * el.sin(), target.z + r * az.cos() * el.cos()],
             target: ORBIT_TARGET,
-        };
+        }
+        .in_nave();
 
         app.advance(&renderer, frame.dt.min(1.0 / 20.0));
         let Some(surface) = renderer.acquire_surface_texture() else { return };

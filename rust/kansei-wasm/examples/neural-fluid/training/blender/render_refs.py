@@ -3,8 +3,9 @@
 Builds each frame from its JSON (written by `native --dump` or `native --sequence`) and the
 meshes the dump exported, so Cycles sees exactly Kansei's triangles, camera and light:
 
-- the pool's mosaic and the deck's pavers (node groups drawing the input shader's patterns), the
-  coping, wall, gravel, clay and stone: diffuse;
+- the pool's mosaic (a node group drawing the input shader's pattern), the basin's rim, clay and
+  stone: diffuse; Sponza (its parts as Kansei loaded them): diffuse, its base colour textures,
+  the plants' alpha masks cut out;
 - metal: Principled, metallic 1, its colour as F0, its roughness;
 - glass and ice: Glass BSDF of the body's index, tint and roughness (frosted above 0); the water:
   Glass BSDF, index 1.333, its surface the frame's height field with Kansei's normals; the
@@ -56,21 +57,30 @@ def args():
     ap.add_argument('--no-mnee', action='store_true')
     ap.add_argument('--scale', type=float, default=1.0, help='render at this multiple of the frame\'s size (stills)')
     ap.add_argument('--assets', default='', help='folder with the HDR image (default: <data>/../../assets)')
+    ap.add_argument('--sponza', default='', help="Sponza's textures' folder (default: the dump's sponza.json)")
+    ap.add_argument('--skip-sponza', action='store_true', help='leave Sponza out (a check)')
+    ap.add_argument('--skip', default='', help='checks: leave out "bodies" and/or "water" (comma separated)')
     return ap.parse_args(argv)
 
 
-def read_mesh(path):
+def read_mesh(path, uvs=False):
+    """A mesh written by `world::export_meshes` (`NFM1`, or `NFM2` with uvs)."""
     with open(path, 'rb') as f:
-        assert f.read(4) == b'NFM1'
-        nv, ni = np.frombuffer(f.read(8), np.uint32)
-        pos = np.frombuffer(f.read(int(nv) * 12), np.float32).reshape(-1, 3)
-        nor = np.frombuffer(f.read(int(nv) * 12), np.float32).reshape(-1, 3)
-        idx = np.frombuffer(f.read(int(ni) * 4), np.uint32).reshape(-1, 3)
+        magic = f.read(4)
+        assert magic in (b'NFM1', b'NFM2')
+        nv, ni = (int(v) for v in np.frombuffer(f.read(8), np.uint32))
+        pos = np.frombuffer(f.read(nv * 12), np.float32).reshape(-1, 3)
+        nor = np.frombuffer(f.read(nv * 12), np.float32).reshape(-1, 3)
+        uv = np.frombuffer(f.read(nv * 8), np.float32).reshape(-1, 2) if magic == b'NFM2' else None
+        idx = np.frombuffer(f.read(ni * 4), np.uint32).reshape(-1, 3)
+    if uvs:
+        return pos.copy(), nor.copy(), idx.copy(), None if uv is None else uv.copy()
     return pos.copy(), nor.copy(), idx.copy()
 
 
-def make_mesh(name, pos, nor, tris):
-    """A Blender mesh of triangles with per-vertex custom normals (smooth shading)."""
+def make_mesh(name, pos, nor, tris, uv=None):
+    """A Blender mesh of triangles with per-vertex custom normals (smooth shading) and, given
+    them, uvs (glTF's, top-left origin: flipped to Blender's)."""
     me = bpy.data.meshes.new(name)
     nv, nt = len(pos), len(tris)
     me.vertices.add(nv)
@@ -84,6 +94,11 @@ def make_mesh(name, pos, nor, tris):
     me.validate(clean_customdata=False)
     n = nor / np.maximum(np.linalg.norm(nor, axis=1, keepdims=True), 1e-8)
     me.normals_split_custom_set_from_vertices([tuple(v) for v in n])
+    if uv is not None:
+        layer = me.uv_layers.new(name='UVMap')
+        per_loop = uv[tris.ravel()].copy()
+        per_loop[:, 1] = 1.0 - per_loop[:, 1]
+        layer.data.foreach_set('uv', per_loop.astype(np.float32).ravel())
     return me
 
 
@@ -189,6 +204,40 @@ def diffuse_from(tree, color_socket):
     tree.links.new(bsdf.outputs[0], out.inputs['Surface'])
 
 
+def textured_material(name, image_path, base_color, alpha_cutoff):
+    """Sponza's surfaces, as the input material draws them: diffuse, albedo the base colour times
+    the texture; an alpha-masked texture is a hole where its alpha is under the cut-off."""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    N, L = nt.nodes, nt.links
+    out = N.new('ShaderNodeOutputMaterial')
+    diffuse = N.new('ShaderNodeBsdfDiffuse')
+    tex = N.new('ShaderNodeTexImage')
+    tex.image = bpy.data.images.load(image_path, check_existing=True)
+    tex.interpolation = 'Linear'
+    mul = N.new('ShaderNodeMix')
+    mul.data_type = 'RGBA'
+    mul.blend_type = 'MULTIPLY'
+    mul.inputs['Factor'].default_value = 1.0
+    L.new(tex.outputs['Color'], mul.inputs['A'])
+    mul.inputs['B'].default_value = (*base_color[:3], 1.0)
+    L.new(mul.outputs['Result'], diffuse.inputs['Color'])
+    if alpha_cutoff is not None:
+        n = Nodes(nt)
+        opaque = n.math('GREATER_THAN', tex.outputs['Alpha'], alpha_cutoff - 1e-6)
+        hole = N.new('ShaderNodeBsdfTransparent')
+        mix = N.new('ShaderNodeMixShader')
+        L.new(opaque, mix.inputs['Fac'])
+        L.new(hole.outputs[0], mix.inputs[1])
+        L.new(diffuse.outputs[0], mix.inputs[2])
+        L.new(mix.outputs[0], out.inputs['Surface'])
+    else:
+        L.new(diffuse.outputs[0], out.inputs['Surface'])
+    return m
+
+
 def mosaic_material():
     """The pool's mosaic, as `world.rs`'s `mosaic` draws it: grout every MOSAIC m on the face's
     plane, each tile's shade varied by its cell."""
@@ -215,31 +264,6 @@ def mosaic_material():
                   n.math('COSINE', n.math('SUBTRACT', n.math('MULTIPLY', cu, 0.7), n.math('MULTIPLY', cv, 1.9))))
     shade = n.math('ADD', 1.0, n.math('MULTIPLY', wave, K.TILE_VARIATION))
     color = n.mix_color(n.math('MAXIMUM', grout(qu), grout(qv)), n.scale_color(K.TILE_COLOR, shade), K.GROUT_COLOR)
-    diffuse_from(m.node_tree, color)
-    return m
-
-
-def paver_material():
-    """The deck's pavers, as `world.rs`'s `pavers` draws them: a running bond of PAVER slabs,
-    each slab's shade varied by its row and column."""
-    m = bpy.data.materials.new('Pavers')
-    m.use_nodes = True
-    m.node_tree.nodes.clear()
-    n = Nodes(m.node_tree)
-    p, _ = object_coordinates(n)
-    px, pz = p[0], p[2]
-    w, h = K.PAVER
-    row = n.math('FLOOR', n.math('DIVIDE', pz, h))
-    odd = n.math('SUBTRACT', row, n.math('MULTIPLY', 2.0, n.math('FLOOR', n.math('MULTIPLY', row, 0.5))))
-    x = n.math('ADD', px, n.math('MULTIPLY', odd, 0.5 * w))
-    col = n.math('FLOOR', n.math('DIVIDE', x, w))
-    dx = n.math('MULTIPLY', n.math('ABSOLUTE', n.math('SUBTRACT', n.fract(n.math('ADD', n.math('DIVIDE', x, w), 0.5)), 0.5)), w)
-    dz = n.math('MULTIPLY', n.math('ABSOLUTE', n.math('SUBTRACT', n.fract(n.math('ADD', n.math('DIVIDE', pz, h), 0.5)), 0.5)), h)
-    joint = n.math('MAXIMUM', n.math('LESS_THAN', dx, K.PAVER_JOINT), n.math('LESS_THAN', dz, K.PAVER_JOINT))
-    wave = n.math('MULTIPLY', n.math('SINE', n.math('ADD', n.math('MULTIPLY', col, 1.7), n.math('MULTIPLY', row, 2.9))),
-                  n.math('COSINE', n.math('SUBTRACT', n.math('MULTIPLY', col, 0.9), n.math('MULTIPLY', row, 1.3))))
-    shade = n.math('ADD', 1.0, n.math('MULTIPLY', wave, K.PAVER_VARIATION))
-    color = n.mix_color(joint, n.scale_color(K.PAVER_COLOR, shade), K.JOINT_COLOR)
     diffuse_from(m.node_tree, color)
     return m
 
@@ -353,7 +377,7 @@ def setup(a, first):
     except AttributeError:
         pass
     cy.max_bounces = 24
-    cy.diffuse_bounces = 3
+    cy.diffuse_bounces = 5
     cy.glossy_bounces = 8
     cy.transmission_bounces = 16
     cy.transparent_max_bounces = 8
@@ -385,6 +409,7 @@ def setup(a, first):
     sc.render.image_settings.exr_codec = 'ZIP'
     vl = sc.view_layers[0]
     vl.use_pass_position = a.position
+    vl.use_pass_normal = a.position
     assets = a.assets or os.path.join(os.path.dirname(os.path.dirname(a.data)), 'assets')
     sc.world = hdri_world(os.path.join(assets, K.HDRI))
 
@@ -392,9 +417,30 @@ def setup(a, first):
     root = bpy.data.objects.new('Kansei', None)
     sc.collection.objects.link(root)
     root.rotation_euler = (math.pi / 2, 0.0, 0.0)
-    pieces = (('pool', mosaic_material()), ('coping', diffuse_material('Coping', K.COPING_COLOR)), ('deck', paver_material()),
-              ('wall', diffuse_material('Wall', K.WALL_COLOR)), ('ground', diffuse_material('Ground', K.GROUND_COLOR)))
+    pieces = (('pool', mosaic_material()), ('coping', diffuse_material('Coping', K.COPING_COLOR)))
     meshes = {name: read_mesh(os.path.join(a.data, 'meshes', f'{name}.bin')) for name in SHAPES + ('water',) + tuple(p[0] for p in pieces)}
+    for name, material in pieces:
+        ob = link(name.title(), make_mesh(name, *meshes[name]), root)
+        ob.data.materials.append(material)
+        caustics(ob, receiver=not a.no_mnee)
+    # Sponza, part by part as Kansei loaded it, or the plain floor without it
+    sponza_json = os.path.join(a.data, 'meshes', 'sponza.json')
+    if os.path.exists(sponza_json) and not a.skip_sponza:
+        sp = json.load(open(sponza_json))
+        texture_dir = a.sponza or sp['texture_dir']
+        for k, part in enumerate(sp['parts']):
+            pos, nor, tris, uv = read_mesh(os.path.join(a.data, 'meshes', part['file']), uvs=True)
+            ob = link(f'Sponza{k}', make_mesh(f'sponza{k}', pos, nor, tris, uv), root)
+            if part['texture']:
+                mat = textured_material(f'Sponza{k}', os.path.join(texture_dir, part['texture']), part['base_color'], part['alpha_cutoff'])
+            else:
+                mat = diffuse_material(f'Sponza{k}', part['base_color'][:3])
+            ob.data.materials.append(mat)
+            caustics(ob, receiver=not a.no_mnee)
+    elif os.path.exists(os.path.join(a.data, 'meshes', 'floor.bin')):
+        ob = link('Floor', make_mesh('floor', *read_mesh(os.path.join(a.data, 'meshes', 'floor.bin'))), root)
+        ob.data.materials.append(diffuse_material('Floor', K.COPING_COLOR))
+        caustics(ob, receiver=not a.no_mnee)
     # the dragon: Kansei draws the low-poly, Cycles the scan it was made from (training/dragon.py)
     low_dragon = meshes['dragon']
     high = os.path.join(assets, 'dragon_high.bin')
@@ -402,10 +448,6 @@ def setup(a, first):
         meshes['dragon'] = read_mesh(high)
     else:
         print('no dragon_high.bin: rendering the low-poly dragon', flush=True)
-    for name, material in pieces:
-        ob = link(name.title(), make_mesh(name, *meshes[name]), root)
-        ob.data.materials.append(material)
-        caustics(ob, receiver=not a.no_mnee)
     shapes = {s: make_mesh(s, *meshes[s]) for s in SHAPES}
     for me in shapes.values():
         me.materials.append(None)
@@ -508,7 +550,7 @@ def render_frame(a, ctx, rec, frames_dir, out_path):
     # bodies and the water: made for this frame, removed after
     made_obs, made_mats, made_meshes = [], [], []
     body_matrices = []
-    for k, b in enumerate(rec['frame']['bodies']):
+    for k, b in enumerate(rec['frame']['bodies'] if 'bodies' not in a.skip else []):
         from_scene = body_matrix(b)
         ob = link(f'Body{k}', ctx['shapes'][b['shape']], ctx['root'], mat4(from_scene.T.ravel()))
         if b['finish'] in ('clay', 'stone'):
@@ -531,6 +573,7 @@ def render_frame(a, ctx, rec, frames_dir, out_path):
     wme = make_mesh('water', pos, nor, tris)
     wme.materials.append(ctx['water_mat'])
     water = link('Water', wme, ctx['root'])
+    water.hide_render = 'water' in a.skip
     caustics(water, caster=not a.no_mnee)
     made_obs.append(water)
     made_meshes.append(wme)

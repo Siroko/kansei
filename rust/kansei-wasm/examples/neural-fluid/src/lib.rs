@@ -10,6 +10,7 @@
 
 pub mod inputs;
 pub mod scene;
+pub mod sponza;
 pub mod unet;
 pub mod view;
 pub mod water;
@@ -35,10 +36,11 @@ pub struct Lab {
 }
 
 impl Lab {
-    /// Inputs at `width × height` (the network's resolution).
-    pub fn new(renderer: &Renderer, width: u32, height: u32) -> Self {
+    /// Inputs at `width × height` (the network's resolution), the pool in `sponza` (or on a plain
+    /// floor without it).
+    pub fn new(renderer: &Renderer, width: u32, height: u32, sponza: Option<sponza::Sponza>) -> Self {
         let water = Water::new(renderer.device());
-        let world = World::new(water.vertex_buffer());
+        let world = World::new(renderer.device(), renderer.queue(), water.vertex_buffer(), sponza);
         let inputs = Inputs::new(renderer.device(), width, height);
         Self { world, water, inputs }
     }
@@ -104,8 +106,9 @@ pub struct NeuralFluid {
 }
 
 impl NeuralFluid {
-    /// At the network's resolution `width × height`, drawing into targets of `format`.
-    pub fn new(renderer: &Renderer, format: wgpu::TextureFormat, network: Option<Network>, width: u32, height: u32) -> Self {
+    /// At the network's resolution `width × height`, drawing into targets of `format`, the pool
+    /// in `sponza` (or on a plain floor without it).
+    pub fn new(renderer: &Renderer, format: wgpu::TextureFormat, network: Option<Network>, width: u32, height: u32, sponza: Option<sponza::Sponza>) -> Self {
         let (device, queue) = (renderer.device(), renderer.queue());
         let blank = device
             .create_texture(&wgpu::TextureDescriptor {
@@ -120,7 +123,7 @@ impl NeuralFluid {
             })
             .create_view(&Default::default());
         let mut app = Self {
-            lab: Lab::new(renderer, width, height),
+            lab: Lab::new(renderer, width, height, sponza),
             network,
             unet: None,
             viewer: Viewer::new(device, queue, format),

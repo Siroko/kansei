@@ -24,26 +24,30 @@ use kansei_core::math::Vec3;
 use kansei_core::objects::{Renderable, Scene, SceneNode};
 
 use crate::scene::*;
+use crate::sponza::{Sponza, SponzaMaterial};
 
 /// The opaque layer's material: position and id, glass's index, normal and roughness, albedo.
 const INPUT_WGSL: &str = r#"
-// albedo; id, roughness, pattern, index of refraction
-struct Surface { albedo: vec4f, params: vec4f };
+// albedo; id, roughness, pattern, index of refraction; alpha cut-off (0: opaque)
+struct Surface { albedo: vec4f, params: vec4f, extra: vec4f };
 @group(0) @binding(0) var<uniform> surface: Surface;
+@group(0) @binding(1) var albedo_map: texture_2d<f32>;
+@group(0) @binding(2) var albedo_sampler: sampler;
 @group(1) @binding(0) var<uniform> view_matrix: mat4x4f;
 @group(1) @binding(1) var<uniform> projection_matrix: mat4x4f;
 @group(2) @binding(0) var<uniform> normal_matrix: mat4x4f;
 @group(2) @binding(1) var<uniform> world_matrix: mat4x4f;
 
-struct VOut { @builtin(position) clip: vec4f, @location(0) world: vec3f, @location(1) normal: vec3f };
+struct VOut { @builtin(position) clip: vec4f, @location(0) world: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f };
 
 @vertex
-fn vertex_main(@location(0) position: vec4f, @location(1) normal: vec3f) -> VOut {
+fn vertex_main(@location(0) position: vec4f, @location(1) normal: vec3f, @location(2) uv: vec2f) -> VOut {
     let w = world_matrix * position;
     var out: VOut;
     out.clip = projection_matrix * view_matrix * w;
     out.world = w.xyz;
     out.normal = (normal_matrix * vec4f(normal, 0.0)).xyz;
+    out.uv = uv;
     return out;
 }
 
@@ -76,19 +80,6 @@ fn mosaic(p: vec3f, n: vec3f) -> vec3f {
     return mix(TILE_COLOR * v, GROUT_COLOR, max(line.x, line.y));
 }
 
-// The deck's pavers: a running bond of PAVER slabs (every other row shifted half a slab), joints
-// box-filtered, each slab's shade varied a little. Blender's paver node group draws the same.
-fn pavers(p: vec3f) -> vec3f {
-    let row = floor(p.z / PAVER.y);
-    let x = p.x + 0.5 * PAVER.x * (row - 2.0 * floor(row * 0.5));
-    let col = floor(x / PAVER.x);
-    let d = vec2f(abs(fract(x / PAVER.x + 0.5) - 0.5) * PAVER.x, abs(fract(p.z / PAVER.y + 0.5) - 0.5) * PAVER.y);
-    let w = max(fwidth(p.xz), vec2f(1e-5));
-    let joint = 1.0 - smoothstep(vec2f(PAVER_JOINT) - w, vec2f(PAVER_JOINT) + w, d);
-    let v = 1.0 + PAVER_VARIATION * sin(col * 1.7 + row * 2.9) * cos(col * 0.9 - row * 1.3);
-    return mix(PAVER_COLOR * v, JOINT_COLOR, max(joint.x, joint.y));
-}
-
 @fragment
 fn fragment_main(in: VOut, @builtin(front_facing) front: bool) -> LayerOut {
     var n = normalize(in.normal);
@@ -97,10 +88,15 @@ fn fragment_main(in: VOut, @builtin(front_facing) front: bool) -> LayerOut {
     }
     var albedo = surface.albedo.rgb;
     let pattern = u32(round(surface.params.z));
+    // (sampled before any discard, in uniform control flow)
+    let texel = textureSample(albedo_map, albedo_sampler, in.uv);
     if (pattern == 1u) {
         albedo = mosaic(in.world, n);
-    } else if (pattern == 2u) {
-        albedo = pavers(in.world);
+    } else if (pattern == 3u) {
+        if (texel.a < surface.extra.x) {
+            discard;
+        }
+        albedo = albedo * texel.rgb;
     }
     var out: LayerOut;
     out.position = vec4f(in.world, surface.params.x);
@@ -157,16 +153,12 @@ fn input_wgsl() -> String {
         format!("const TILE_COLOR: vec3f = {};", wgsl_vec3(TILE_COLOR)),
         format!("const GROUT_COLOR: vec3f = {};", wgsl_vec3(GROUT_COLOR)),
         format!("const TILE_VARIATION: f32 = {TILE_VARIATION:?};"),
-        format!("const PAVER: vec2f = vec2f({:?}, {:?});", PAVER[0], PAVER[1]),
-        format!("const PAVER_JOINT: f32 = {PAVER_JOINT:?};"),
-        format!("const PAVER_COLOR: vec3f = {};", wgsl_vec3(PAVER_COLOR)),
-        format!("const JOINT_COLOR: vec3f = {};", wgsl_vec3(JOINT_COLOR)),
-        format!("const PAVER_VARIATION: f32 = {PAVER_VARIATION:?};"),
     ];
     INPUT_WGSL.replace("KANSEI_CONSTANTS", &constants.join("\n"))
 }
 
-/// What a surface is for the network: id, albedo, roughness, pattern, index of refraction.
+/// What a surface is for the network: id, albedo, roughness, pattern, index of refraction, and
+/// for a textured one (`PATTERN_TEXTURE`) its texture and alpha cut-off.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub id: u32,
@@ -174,6 +166,8 @@ pub struct Look {
     pub roughness: f32,
     pub pattern: u32,
     pub ior: f32,
+    pub texture: Option<usize>,
+    pub cutoff: f32,
 }
 
 impl Look {
@@ -183,19 +177,52 @@ impl Look {
             Finish::Glass => (b.roughness, b.ior),
             _ => (0.0, 0.0),
         };
-        Self { id: b.finish.id(), albedo: b.color, roughness, pattern: PATTERN_PLAIN, ior }
+        Self { id: b.finish.id(), albedo: b.color, roughness, pattern: PATTERN_PLAIN, ior, texture: None, cutoff: 0.0 }
     }
 
     fn stone(albedo: [f32; 3], pattern: u32) -> Self {
-        Self { id: ID_STONE, albedo, roughness: 0.0, pattern, ior: 0.0 }
+        Self { id: ID_STONE, albedo, roughness: 0.0, pattern, ior: 0.0, texture: None, cutoff: 0.0 }
+    }
+
+    fn sponza(m: &SponzaMaterial) -> Self {
+        let [r, g, b, _] = m.base_color;
+        Self { id: ID_STONE, albedo: [r, g, b], roughness: 0.0, pattern: if m.texture.is_some() { PATTERN_TEXTURE } else { PATTERN_PLAIN }, ior: 0.0, texture: m.texture, cutoff: m.alpha_cutoff.unwrap_or(0.0) }
     }
 }
 
-fn input_material(label: &str, look: Look) -> Material {
-    let mut m = Material::new(label, &input_wgsl(), vec![Binding::uniform(0, ShaderStages::FRAGMENT)], MaterialOptions { mrt_output_count: Some(4), ..Default::default() });
+/// A texture view or sampler bound to a material as it is.
+enum Bound {
+    View(wgpu::TextureView),
+    Sampler(wgpu::Sampler),
+}
+
+impl kansei_core::buffers::Bindable for Bound {
+    fn ensure_ready(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue) {}
+    fn binding_resource(&self) -> Option<kansei_core::materials::BindingResource<'_>> {
+        Some(match self {
+            Bound::View(v) => kansei_core::materials::BindingResource::TextureView(v),
+            Bound::Sampler(s) => kansei_core::materials::BindingResource::Sampler(s),
+        })
+    }
+}
+
+/// The textures the input materials sample: a white one for the untextured, and Sponza's.
+struct Textures {
+    white: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    sponza: Vec<wgpu::TextureView>,
+}
+
+fn input_material(label: &str, look: Look, textures: &Textures) -> Material {
+    let bindings = vec![Binding::uniform(0, ShaderStages::FRAGMENT), Binding::texture_2d(1, ShaderStages::FRAGMENT), Binding::sampler(2, ShaderStages::FRAGMENT)];
+    let options = MaterialOptions { mrt_output_count: Some(4), cull_mode: if look.pattern == PATTERN_TEXTURE { CullMode::None } else { CullMode::Back }, ..Default::default() };
+    let mut m = Material::new(label, &input_wgsl(), bindings, options);
     let [r, g, b] = look.albedo;
     let ior = if look.ior > 0.0 { look.ior - 1.0 } else { 0.0 };
-    m.set_uniform_bindable(0, label, &[r, g, b, 1.0, look.id as f32, look.roughness, look.pattern as f32, ior]);
+    m.set_uniform_bindable(0, label, &[r, g, b, 1.0, look.id as f32, look.roughness, look.pattern as f32, ior, look.cutoff, 0.0, 0.0, 0.0]);
+    let view = look.texture.and_then(|t| textures.sponza.get(t)).unwrap_or(&textures.white).clone();
+    m.set_bindable(1, Bound::View(view));
+    m.set_bindable(2, Bound::Sampler(textures.sampler.clone()));
     m
 }
 
@@ -247,35 +274,21 @@ pub fn pool_mesh() -> Geometry {
     quads("NeuralFluid/Pool", &q)
 }
 
-/// The coping: its lip over the tiles, its top, its outer edge down to the deck.
+/// The basin's rim: its lip over the tiles, its top, and its outer walls down to the floor round
+/// it (the pool stands in Sponza's nave as a raised basin).
 pub fn coping_mesh() -> Geometry {
     let [x, z] = POOL_HALF;
     let (ox, oz) = (x + COPING_WIDTH, z + COPING_WIDTH);
     let mut q = ring_walls([-x, x], [TILE_TOP, COPING_TOP], [-z, z], true);
     q.extend(ring_top([x, z], [ox, oz], COPING_TOP));
-    q.extend(ring_walls([-ox, ox], [DECK_HEIGHT, COPING_TOP], [-oz, oz], false));
+    q.extend(ring_walls([-ox, ox], [FLOOR_Y, COPING_TOP], [-oz, oz], false));
     quads("NeuralFluid/Coping", &q)
 }
 
-/// The deck of pavers, from the coping out to the wall.
-pub fn deck_mesh() -> Geometry {
+/// A plain floor round the basin, for when Sponza is not there.
+pub fn floor_mesh() -> Geometry {
     let edge = [POOL_HALF[0] + COPING_WIDTH, POOL_HALF[1] + COPING_WIDTH];
-    quads("NeuralFluid/Deck", &ring_top(edge, [DECK_HALF; 2], DECK_HEIGHT))
-}
-
-/// The low wall round the deck: its inner face, top and outer face.
-pub fn wall_mesh() -> Geometry {
-    let (i, o) = (DECK_HALF, DECK_HALF + WALL_THICKNESS);
-    let mut q = ring_walls([-i, i], [DECK_HEIGHT, WALL_TOP], [-i, i], true);
-    q.extend(ring_top([i, i], [o, o], WALL_TOP));
-    q.extend(ring_walls([-o, o], [DECK_HEIGHT, WALL_TOP], [-o, o], false));
-    quads("NeuralFluid/Wall", &q)
-}
-
-/// The gravel beyond the wall.
-pub fn ground_mesh() -> Geometry {
-    let o = DECK_HALF + WALL_THICKNESS;
-    quads("NeuralFluid/Ground", &ring_top([o, o], [GROUND_HALF; 2], DECK_HEIGHT))
+    quads("NeuralFluid/Floor", &ring_top(edge, [12.0, 12.0], FLOOR_Y))
 }
 
 /// Flat-shaded triangles (counter-clockwise from outside), each with its face's normal.
@@ -519,14 +532,11 @@ pub fn water_indices() -> Vec<u32> {
     indices
 }
 
-/// The fixed surroundings: (name, mesh, look) for each, as Blender builds them too.
+/// The pool and its basin: (name, mesh, look) for each, as Blender builds them too.
 pub fn set_pieces() -> Vec<(&'static str, Geometry, Look)> {
     vec![
-        ("pool", pool_mesh(), Look { id: ID_TILES, albedo: TILE_COLOR, roughness: 0.0, pattern: PATTERN_MOSAIC, ior: 0.0 }),
+        ("pool", pool_mesh(), Look { id: ID_TILES, ..Look::stone(TILE_COLOR, PATTERN_MOSAIC) }),
         ("coping", coping_mesh(), Look::stone(COPING_COLOR, PATTERN_PLAIN)),
-        ("deck", deck_mesh(), Look::stone(PAVER_COLOR, PATTERN_PAVERS)),
-        ("wall", wall_mesh(), Look::stone(WALL_COLOR, PATTERN_PLAIN)),
-        ("ground", ground_mesh(), Look::stone(GROUND_COLOR, PATTERN_PLAIN)),
     ]
 }
 
@@ -537,35 +547,67 @@ pub struct World {
     bodies: Vec<usize>,
     /// What the bodies are (shape and look): a different set rebuilds the opaque scene.
     kinds: Vec<(Shape, [u32; 8])>,
+    sponza: Option<Sponza>,
+    textures: Textures,
 }
 
 impl World {
-    /// The layers, the water's surface drawn from `water_vertices` (`water::Water::vertex_buffer`).
-    pub fn new(water_vertices: wgpu::Buffer) -> Self {
+    /// The layers, the water's surface drawn from `water_vertices` (`water::Water::vertex_buffer`),
+    /// the pool standing in `sponza`'s nave (or on a plain floor without it).
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, water_vertices: wgpu::Buffer, sponza: Option<Sponza>) -> Self {
         let mut water = Scene::new();
         let geometry = Geometry::from_gpu_vertices("NeuralFluid/Water", water_vertices, water_indices());
         let material = Material::new("NeuralFluid/Water", WATER_WGSL, Vec::new(), MaterialOptions { mrt_output_count: Some(4), cull_mode: CullMode::None, ..Default::default() });
         let mut r = Renderable::new(geometry, material);
         r.cast_shadow = false;
         water.add(SceneNode::Renderable(r));
-        let mut world = Self { opaque: Scene::new(), water, bodies: Vec::new(), kinds: Vec::new() };
+        let textures = Textures {
+            white: crate::sponza::mipmapped_texture(device, queue, "NeuralFluid/White", 1, 1, &[255; 4]),
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("NeuralFluid/Albedo"),
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                anisotropy_clamp: 8,
+                ..Default::default()
+            }),
+            sponza: sponza.as_ref().map_or(Vec::new(), |s| s.textures.iter().map(|t| crate::sponza::mipmapped_texture(device, queue, &t.uri, t.width, t.height, &t.rgba)).collect()),
+        };
+        let mut world = Self { opaque: Scene::new(), water, bodies: Vec::new(), kinds: Vec::new(), sponza, textures };
         world.rebuild(&[]);
         world
     }
 
+    pub fn sponza(&self) -> Option<&Sponza> {
+        self.sponza.as_ref()
+    }
+
     fn rebuild(&mut self, bodies: &[Body]) {
         let mut scene = Scene::new();
-        for (name, geometry, look) in set_pieces() {
-            let mut r = Renderable::new(geometry, input_material(&format!("NeuralFluid/{name}"), look));
+        let add = |scene: &mut Scene, label: &str, geometry: Geometry, look: Look| {
+            let mut r = Renderable::new(geometry, input_material(label, look, &self.textures));
             r.cast_shadow = false;
-            scene.add(SceneNode::Renderable(r));
+            scene.add(SceneNode::Renderable(r))
+        };
+        for (name, geometry, look) in set_pieces() {
+            add(&mut scene, &format!("NeuralFluid/{name}"), geometry, look);
+        }
+        match &self.sponza {
+            Some(sponza) => {
+                for (k, part) in sponza.parts.iter().enumerate() {
+                    add(&mut scene, &format!("NeuralFluid/Sponza{k}"), Geometry::new("NeuralFluid/Sponza", part.geometry.vertices.clone(), part.geometry.indices.clone()), Look::sponza(&sponza.materials[part.material]));
+                }
+            }
+            None => {
+                add(&mut scene, "NeuralFluid/Floor", floor_mesh(), Look::stone(COPING_COLOR, PATTERN_PLAIN));
+            }
         }
         self.bodies.clear();
         self.kinds.clear();
         for (k, b) in bodies.iter().enumerate() {
-            let mut r = Renderable::new(shape_mesh(b.shape), input_material(&format!("NeuralFluid/Body{k}"), Look::of(b)));
-            r.cast_shadow = false;
-            self.bodies.push(scene.add(SceneNode::Renderable(r)));
+            self.bodies.push(add(&mut scene, &format!("NeuralFluid/Body{k}"), shape_mesh(b.shape), Look::of(b)));
             self.kinds.push(Self::kind(b));
         }
         self.opaque = scene;
@@ -590,33 +632,62 @@ impl World {
     }
 }
 
-/// Write the meshes Blender builds the scene from into `dir`: the set pieces, a unit mesh of each
-/// shape and the water grid (flat; each frame's heights lift it). Each file is `NFM1`, vertex and
-/// index counts (u32), positions and normals (f32 × 3 each), indices (u32).
-pub fn export_meshes(dir: &std::path::Path) -> std::io::Result<()> {
+fn write_mesh(path: &std::path::Path, g: &Geometry, uvs: bool) -> std::io::Result<()> {
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    f.write_all(if uvs { b"NFM2" } else { b"NFM1" })?;
+    f.write_all(&(g.vertices.len() as u32).to_le_bytes())?;
+    f.write_all(&(g.indices.len() as u32).to_le_bytes())?;
+    for v in &g.vertices {
+        f.write_all(bytemuck::cast_slice(&v.position[..3]))?;
+    }
+    for v in &g.vertices {
+        f.write_all(bytemuck::cast_slice(&v.normal))?;
+    }
+    if uvs {
+        for v in &g.vertices {
+            f.write_all(bytemuck::cast_slice(&v.uv))?;
+        }
+    }
+    f.write_all(bytemuck::cast_slice(&g.indices))
+}
+
+/// Write the meshes Blender builds the scene from into `dir`: the pool and its basin, a unit mesh
+/// of each shape, the water grid (flat; each frame's heights lift it), and Sponza's parts in the
+/// scene's frame (`sponza/<k>.bin`, with uvs) with `sponza.json` (each part's material: base
+/// colour, texture file in `texture_dir`, alpha cut-off), or the plain floor without it. Each
+/// mesh is `NFM1` (`NFM2` with uvs), vertex and index counts (u32), positions and normals (f32 ×
+/// 3 each), uvs (f32 × 2, `NFM2`), indices (u32).
+pub fn export_meshes(dir: &std::path::Path, sponza: Option<(&Sponza, &std::path::Path)>) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let write = |name: &str, g: &Geometry| -> std::io::Result<()> {
-        let mut f = std::io::BufWriter::new(std::fs::File::create(dir.join(format!("{name}.bin")))?);
-        f.write_all(b"NFM1")?;
-        f.write_all(&(g.vertices.len() as u32).to_le_bytes())?;
-        f.write_all(&(g.indices.len() as u32).to_le_bytes())?;
-        for v in &g.vertices {
-            f.write_all(bytemuck::cast_slice(&v.position[..3]))?;
-        }
-        for v in &g.vertices {
-            f.write_all(bytemuck::cast_slice(&v.normal))?;
-        }
-        f.write_all(bytemuck::cast_slice(&g.indices))
-    };
     for (name, g, _) in set_pieces() {
-        write(name, &g)?;
+        write_mesh(&dir.join(format!("{name}.bin")), &g, false)?;
     }
     for s in Shape::ALL {
-        write(s.name(), &shape_mesh(s))?;
+        write_mesh(&dir.join(format!("{}.bin", s.name())), &shape_mesh(s), false)?;
     }
     let [nx, nz] = GRID;
     let flat: Vec<[f32; 3]> = (0..nz).flat_map(|j| (0..nx).map(move |i| water_vertex(i, j, 0.0))).collect();
-    write("water", &mesh("water", &flat, &vec![[0.0, 1.0, 0.0]; flat.len()], water_indices()))
+    write_mesh(&dir.join("water.bin"), &mesh("water", &flat, &vec![[0.0, 1.0, 0.0]; flat.len()], water_indices()), false)?;
+    match sponza {
+        Some((sponza, texture_dir)) => {
+            std::fs::create_dir_all(dir.join("sponza"))?;
+            let mut parts = Vec::new();
+            for (k, part) in sponza.parts.iter().enumerate() {
+                write_mesh(&dir.join("sponza").join(format!("{k}.bin")), &part.geometry, true)?;
+                let m = &sponza.materials[part.material];
+                parts.push(serde_json::json!({
+                    "file": format!("sponza/{k}.bin"),
+                    "base_color": m.base_color,
+                    "texture": m.texture.map(|t| sponza.textures[t].uri.clone()),
+                    "alpha_cutoff": m.alpha_cutoff,
+                }));
+            }
+            let json = serde_json::json!({ "texture_dir": texture_dir.to_string_lossy(), "parts": parts });
+            std::fs::write(dir.join("sponza.json"), serde_json::to_string_pretty(&json).unwrap())?;
+        }
+        None => write_mesh(&dir.join("floor.bin"), &floor_mesh(), false)?,
+    }
+    Ok(())
 }
 
 /// The water grid's vertex (i, j) at height `h`.
