@@ -5,6 +5,7 @@
 //! cargo run --release --bin native -- --dump <dir> [--episodes N] [--start E] [--frames K] [--seed S]
 //! cargo run --release --bin native -- --sequence <dir> [--seconds 12] [--fps 5] [--from 0]
 //! cargo run --release --bin native -- --eval <sequence dir> --out <dir> [--weights <file>]
+//! cargo run --release --bin native -- --repack <dump dir> [--from 0] [--count N]
 //! cargo run --release --bin native -- --bench [--weights <file>] [--sizes 512x288,768x432,1024x576] [--display 1920x1080] [--frames 200]
 //! ```
 //!
@@ -27,6 +28,9 @@
 //! `--eval` restores each frame of a dumped sequence (bodies, light, camera, heights) and runs
 //! the whole runtime path on it (inputs, packing, the WGSL network), writing the radiance as
 //! `<name>.rad.f16` for `training/evaluate.py`.
+//!
+//! `--repack` restores each frame of a dump (as `--eval` does) and writes its packed inputs
+//! again, for when the packing changes: the Cycles renders stay valid, since the scene does not.
 //!
 //! `--bench` times the frame headless at each network size: the water's steps, both layers,
 //! the packing, the network and the upscale to `--display`, blocks of frames alternating
@@ -282,6 +286,39 @@ fn eval() {
     std::process::exit(0);
 }
 
+fn repack() {
+    let dir = PathBuf::from(arg::<String>("--repack").expect("--repack <dump dir>"));
+    let (w, h) = (NET_WIDTH, NET_HEIGHT);
+    let mut renderer = headless(w, h);
+    let mut lab = Lab::new(&renderer, w, h, load_sponza().0);
+    lab.inputs.set_normalisation(renderer.queue(), &[0.0; CHANNELS], &[1.0; CHANNELS]);
+    let mut cam = camera(w as f32 / h as f32);
+    let frames = dir.join("frames");
+    let mut names: Vec<String> = std::fs::read_dir(&frames).unwrap().filter_map(|e| e.ok()?.file_name().into_string().ok()?.strip_suffix(".json").map(String::from)).collect();
+    names.sort();
+    let from = arg("--from").unwrap_or(0usize).min(names.len());
+    let count = arg("--count").unwrap_or(names.len());
+    let names = &names[from..(from + count).min(names.len())];
+    let t0 = std::time::Instant::now();
+    for (k, name) in names.iter().enumerate() {
+        let still = load_still(&frames, name);
+        lab.water.set_heights(renderer.queue(), &still.heights);
+        lab.water.write_vertices(renderer.device(), renderer.queue());
+        lab.render_inputs(&mut renderer, &mut cam, &still.frame);
+        let inputs = read_inputs(&renderer, &lab);
+        write(&frames.join(format!("{name}.in.f16")), bytemuck::cast_slice(&inputs));
+        let path = frames.join(format!("{name}.json"));
+        let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record["channels"] = CHANNELS.into();
+        write(&path, serde_json::to_string_pretty(&record).unwrap().as_bytes());
+        if (k + 1) % 500 == 0 || k + 1 == names.len() {
+            eprintln!("repacked {} of {} ({:.1} s)", k + 1, names.len(), t0.elapsed().as_secs_f32());
+        }
+    }
+    std::mem::forget(renderer);
+    std::process::exit(0);
+}
+
 fn size_arg(s: &str) -> (u32, u32) {
     let (w, h) = s.split_once('x').expect("WxH");
     (w.parse().unwrap(), h.parse().unwrap())
@@ -510,6 +547,9 @@ fn main() {
     }
     if std::env::args().any(|a| a == "--eval") {
         return eval();
+    }
+    if std::env::args().any(|a| a == "--repack") {
+        return repack();
     }
     if std::env::args().any(|a| a == "--bench") {
         return bench();

@@ -3,6 +3,11 @@
 //! a `vec4<f32>`, group by group (`[group][y][x]`), each normalised by the statistics the network
 //! was trained with (`unet::Network::mean`, `inv_std`; none for the dump).
 //!
+//! Where the view ray meets the water first, the opaque layer is read where the ray, bent by the
+//! water's surface, lands (marched in screen space against the opaque layer's positions; the
+//! straight ray's point when the march leaves the screen or something above the water hides the
+//! landing): groups 0 to 3, 5, 7 and 9 describe the surface seen through the water.
+//!
 //! | group | channels |
 //! |---|---|
 //! | 0 | opaque layer's world position (0 for the sky), glass's index of refraction less 1 (0 elsewhere) |
@@ -15,8 +20,10 @@
 //! | 7 | direction to the light from the opaque point, and its distance |
 //! | 8 | direction to the light from the water's surface, and its distance |
 //! | 9 | where the line from an underwater opaque point to the light meets the still water's level: the height field's normal there (x, z) and height, and the line's length under water (0 above water) |
+//! | 10 | the height field's curvature (its Laplacian, 1/m) there, over 1 and over 3 cells; whether the bent view ray landed (1) or the straight ray's point stands in (0, and 0 off the water); how far the bending moved the point seen (m) |
 //!
-//! These are positions, directions and ids: nothing is lit, shadowed, reflected or refracted.
+//! These are positions, directions and ids: nothing is lit, shadowed or reflected, and no light
+//! is refracted (the bent view ray only picks which surface the pixel describes).
 
 use bytemuck::{Pod, Zeroable};
 use kansei_core::cameras::Camera;
@@ -25,13 +32,14 @@ use kansei_core::renderers::{GBuffer, Renderer};
 use crate::scene::{Light, GRID, POOL_HALF};
 use crate::world::World;
 
-pub const CHANNELS: usize = 40;
+pub const CHANNELS: usize = 44;
 pub const GROUPS: usize = CHANNELS / 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PackParams {
     inv_view_proj: [[f32; 4]; 4],
+    view_proj: [[f32; 4]; 4],
     camera: [f32; 4],
     light: [f32; 4],
     grid: [f32; 4],
@@ -41,6 +49,7 @@ struct PackParams {
 pub const PACK_WGSL: &str = r#"
 struct Pack {
     inv_view_proj: mat4x4f,
+    view_proj: mat4x4f,
     camera: vec4f,
     light: vec4f,
     // origin x, origin z, cell, pool half x
@@ -77,6 +86,89 @@ fn height(p: vec2f) -> f32 {
     return mix(mix(height_at(a, b), height_at(a + 1, b), f.x), mix(height_at(a, b + 1), height_at(a + 1, b + 1), f.x), f.y);
 }
 
+// The height field's Laplacian at (x, z) over `s` (m).
+fn curvature(e: vec2f, s: f32) -> f32 {
+    return (height(e + vec2f(s, 0.0)) + height(e - vec2f(s, 0.0)) + height(e + vec2f(0.0, s)) + height(e - vec2f(0.0, s)) - 4.0 * height(e)) / (s * s);
+}
+
+// Water's index of refraction; the bent ray's march: steps, their length (m), bisections.
+const WATER_IOR: f32 = 1.333;
+const MARCH_STEPS: i32 = 72;
+const MARCH_STEP: f32 = 0.03;
+const MARCH_BISECT: i32 = 6;
+
+// The pixel (or -1) a world point projects to, and its distance from the camera.
+fn project(q: vec3f) -> vec2i {
+    let clip = pack.view_proj * vec4f(q, 1.0);
+    if (clip.w <= 1e-4) {
+        return vec2i(-1);
+    }
+    let ndc = clip.xy / clip.w;
+    let px = vec2f((ndc.x * 0.5 + 0.5) * f32(pack.dims.x), (0.5 - ndc.y * 0.5) * f32(pack.dims.y));
+    if (px.x < 0.0 || px.y < 0.0 || px.x >= f32(pack.dims.x) || px.y >= f32(pack.dims.y)) {
+        return vec2i(-1);
+    }
+    return vec2i(px);
+}
+
+// Whether the bent ray at q has gone behind what the opaque layer shows at q's pixel: 1 behind
+// an underwater surface, 0 not yet, -1 hidden by something above the water or off the screen.
+fn behind(q: vec3f, c: vec2i) -> i32 {
+    if (c.x < 0) {
+        return -1;
+    }
+    let s = textureLoad(a_position, c, 0);
+    if (u32(round(s.w)) == 0u) {
+        return 0;
+    }
+    if (distance(q, pack.camera.xyz) < distance(s.xyz, pack.camera.xyz)) {
+        return 0;
+    }
+    return select(-1, 1, s.y < 0.01);
+}
+
+// Where the view ray, bent at the water's surface point w (normal wn), lands on the opaque layer:
+// its pixel and the length under water, or a pixel of -1.
+fn land(w: vec3f, wn: vec3f, view: vec3f) -> vec3f {
+    var n = normalize(wn);
+    if (dot(n, view) > 0.0) {
+        n = -n;
+    }
+    let r = refract(view, n, 1.0 / WATER_IOR);
+    if (dot(r, r) < 0.5) {
+        return vec3f(-1.0);
+    }
+    var t0 = 0.0;
+    for (var k = 1; k <= MARCH_STEPS; k++) {
+        let t = f32(k) * MARCH_STEP;
+        let q = w + r * t;
+        let b = behind(q, project(q));
+        if (b < 0) {
+            return vec3f(-1.0);
+        }
+        if (b > 0) {
+            var lo = t0;
+            var hi = t;
+            for (var i = 0; i < MARCH_BISECT; i++) {
+                let mid = 0.5 * (lo + hi);
+                let m = w + r * mid;
+                if (behind(m, project(m)) > 0) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let c = project(w + r * hi);
+            if (c.x < 0) {
+                return vec3f(-1.0);
+            }
+            return vec3f(vec2f(c), hi);
+        }
+        t0 = t;
+    }
+    return vec3f(-1.0);
+}
+
 fn put(g: u32, pixel: u32, v: vec4f) {
     let count = pack.dims.x * pack.dims.y;
     tensor[g * count + pixel] = (v - norm[g]) * norm[KANSEI_GROUPS + g];
@@ -88,11 +180,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let pixel = id.y * pack.dims.x + id.x;
-    let c = vec2i(id.xy);
-    let a_p = textureLoad(a_position, c, 0);
-    let a_n = textureLoad(a_normal, c, 0);
-    let a_s = textureLoad(a_spare, c, 0);
-    let a_c = textureLoad(a_albedo, c, 0);
+    var c = vec2i(id.xy);
     let b_p = textureLoad(b_position, c, 0);
     let b_n = textureLoad(b_normal, c, 0);
 
@@ -101,13 +189,33 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let far = pack.inv_view_proj * vec4f(ndc, 1.0, 1.0);
     let view = normalize(far.xyz / far.w - pack.camera.xyz);
 
+    // the water in front of the opaque layer, and the opaque point the straight ray meets
+    let straight = textureLoad(a_position, c, 0);
+    let d_straight = select(1e9, distance(straight.xyz, pack.camera.xyz), u32(round(straight.w)) > 0u);
+    let d_water = distance(b_p.xyz, pack.camera.xyz);
+    let water = select(0.0, 1.0, b_p.w > 0.5 && d_water < d_straight - 1e-3);
+
+    // seen through the water: the surface the bent ray lands on
+    var landed = 0.0;
+    var under = 0.0;
+    if (water > 0.5) {
+        let l = land(b_p.xyz, b_n.xyz, view);
+        if (l.x >= 0.0) {
+            c = vec2i(l.xy);
+            landed = 1.0;
+            under = l.z;
+        }
+    }
+    let a_p = textureLoad(a_position, c, 0);
+    let a_n = textureLoad(a_normal, c, 0);
+    let a_s = textureLoad(a_spare, c, 0);
+    let a_c = textureLoad(a_albedo, c, 0);
+
     let id_ = u32(round(a_p.w));
     let geometry = select(0.0, 1.0, id_ > 0u);
     let p = a_p.xyz * geometry;
     let n = a_n.xyz * geometry;
     let d_opaque = select(1e9, distance(p, pack.camera.xyz), id_ > 0u);
-    let d_water = distance(b_p.xyz, pack.camera.xyz);
-    let water = select(0.0, 1.0, b_p.w > 0.5 && d_water < d_opaque - 1e-3);
 
     var onehot = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     if (id_ > 0u && id_ <= 5u) {
@@ -125,10 +233,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let dz = (height(p.xz + vec2f(0.0, e)) - height(p.xz - vec2f(0.0, e))) / (2.0 * e);
         n_above = normalize(vec3f(-dx, 1.0, -dz)).xz;
     }
-    let path = select(0.0, min(d_opaque - d_water, 3.0), water > 0.5);
+    let path = select(0.0, min(select(d_opaque - d_water, under, landed > 0.5), 3.0), water > 0.5);
+    let shift = select(0.0, min(distance(p, straight.xyz), 1.0), landed > 0.5);
 
     // the line from an underwater opaque point toward the light, where it meets the still water
     var entry = vec4f(0.0);
+    var focus = vec2f(0.0);
     let l = normalize(pack.light.xyz - p);
     if (inside && depth > 0.005 && l.y > 0.05) {
         let along = -p.y / l.y;
@@ -138,6 +248,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             let ex = (height(e + vec2f(s, 0.0)) - height(e - vec2f(s, 0.0))) / (2.0 * s);
             let ez = (height(e + vec2f(0.0, s)) - height(e - vec2f(0.0, s))) / (2.0 * s);
             entry = vec4f(normalize(vec3f(-ex, 1.0, -ez)).xz, height(e), along);
+            focus = vec2f(curvature(e, s), curvature(e, 3.0 * s));
         }
     }
 
@@ -156,6 +267,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     put(7u, pixel, l_opaque);
     put(8u, pixel, l_water);
     put(9u, pixel, entry);
+    put(10u, pixel, vec4f(focus, landed, shift));
 }
 "#;
 
@@ -262,6 +374,7 @@ impl Inputs {
         let c = camera.position();
         let p = PackParams {
             inv_view_proj: vp.inverse().to_cols_array_2d(),
+            view_proj: vp.to_cols_array_2d(),
             camera: [c.x, c.y, c.z, 1.0],
             light: [light.position[0], light.position[1], light.position[2], light.radius],
             grid: [-POOL_HALF[0], -POOL_HALF[1], 2.0 * POOL_HALF[0] / (GRID[0] - 1) as f32, POOL_HALF[0]],
@@ -298,6 +411,7 @@ mod tests {
 
     #[test]
     fn pack_params_size() {
-        assert_eq!(std::mem::size_of::<super::PackParams>(), 64 + 16 * 4);
+        // two matrices, then four vec4s, as `Pack` lays them out
+        assert_eq!(std::mem::size_of::<super::PackParams>(), 2 * 64 + 16 * 4);
     }
 }
