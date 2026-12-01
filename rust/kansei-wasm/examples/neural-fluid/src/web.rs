@@ -6,8 +6,9 @@
 //! `?sponza=<base URL>` (where Sponza's glTF is; the Khronos repository by default; `0` for none),
 //! `?perf=1` (Kansei's performance overlay).
 //!
-//! Dragging turns the camera; moving the pointer across the water (Kansei's `MouseVectors`) drags
-//! a fingertip through it (`water::Finger`).
+//! Dragging turns the camera, the wheel zooms, a right or shift drag pans, all within the range
+//! of the training cameras (`scene::random_view`); moving the pointer across the water (Kansei's
+//! `MouseVectors`) drags a fingertip through it (`water::Finger`).
 
 use std::cell::RefCell;
 
@@ -17,7 +18,7 @@ use kansei_core::renderers::RendererConfig;
 use kansei_wasm::{fetch_bytes, flag, param, param_or, set_text, Canvas};
 use wasm_bindgen::prelude::*;
 
-use crate::scene::{View, DISTANCE, ELEVATION, NET_HEIGHT, ORBIT_TARGET};
+use crate::scene::{View, DISTANCE, ELEVATION, NET_HEIGHT, ORBIT_TARGET, TARGET_RISE, TARGET_SHIFT, VIEW_AZIMUTH_SPREAD};
 use crate::sponza::{Sponza, SPONZA_URL};
 use crate::unet::Network;
 use crate::view::Mode;
@@ -126,7 +127,9 @@ pub async fn start(canvas_id: &str) -> Result<(), JsValue> {
         });
     }
     let target = Vec3::new(ORBIT_TARGET[0], ORBIT_TARGET[1], ORBIT_TARGET[2]);
-    let mut controls = CameraControls::from_canvas(canvas.element(), target, 5.0);
+    let mut controls = CameraControls::from_canvas(canvas.element(), target, 5.0).with_mouse_pan(canvas.element());
+    // (the controls keep what the mouse does in a state of their own: `update` reads it in)
+    let mut synced = crate::camera(1.0);
     controls.set_elevation(0.42);
     // (the controls' azimuth runs from +z toward +x: this looks along the nave from its +x end)
     controls.set_azimuth(std::f32::consts::FRAC_PI_2);
@@ -151,23 +154,37 @@ pub async fn start(canvas_id: &str) -> Result<(), JsValue> {
                 Command::Still(s) => app.set_still(&renderer, s),
             }
         }
-        // the camera: dragged (which stops the slow orbit) within the range the network saw
+        // the camera: dragged (which stops the slow orbit), zoomed and panned, within the range
+        // of the training cameras (from the nave's +x end, which the controls' azimuth pi/2 faces)
         let dt = frame.dt.min(1.0 / 20.0) as f32;
         since_turned += dt;
+        controls.update(&mut synced, dt);
         if controls.is_dirty() {
             orbit = false;
             since_turned = 0.0;
         }
         if orbit {
-            // a slow swing from side to side, from the nave's +x end
+            // a slow swing from side to side
             controls.set_azimuth(std::f32::consts::FRAC_PI_2 + 0.3 * (0.1 * frame.time as f32).sin());
         }
+        let half_pi = std::f32::consts::FRAC_PI_2;
+        controls.set_azimuth(controls.azimuth().clamp(half_pi - VIEW_AZIMUTH_SPREAD, half_pi + VIEW_AZIMUTH_SPREAD));
         controls.set_elevation(controls.elevation().clamp(ELEVATION[0], ELEVATION[1]));
-        controls.radius = controls.radius.clamp(DISTANCE[0], DISTANCE[1]);
-        let (az, el, r) = (controls.azimuth(), controls.elevation(), controls.radius);
+        let r = controls.radius.clamp(DISTANCE[0], DISTANCE[1]);
+        controls.zoom(controls.radius - r);
+        let look = controls.look_target();
+        let held = Vec3::new(
+            look.x.clamp(target.x - TARGET_SHIFT[0], target.x + TARGET_SHIFT[0]),
+            look.y.clamp(target.y + TARGET_RISE[0], target.y + TARGET_RISE[1]),
+            look.z.clamp(target.z - TARGET_SHIFT[1], target.z + TARGET_SHIFT[1]),
+        );
+        if held.x != look.x || held.y != look.y || held.z != look.z {
+            controls.set_view(held, r, controls.azimuth(), controls.elevation());
+        }
+        let (az, el) = (controls.azimuth(), controls.elevation());
         let view = View {
-            position: [target.x + r * az.sin() * el.cos(), target.y + r * el.sin(), target.z + r * az.cos() * el.cos()],
-            target: ORBIT_TARGET,
+            position: [held.x + r * az.sin() * el.cos(), held.y + r * el.sin(), held.z + r * az.cos() * el.cos()],
+            target: [held.x, held.y, held.z],
         }
         .in_nave();
 
@@ -175,8 +192,8 @@ pub async fn start(canvas_id: &str) -> Result<(), JsValue> {
         mouse.update(dt);
         let (nw, nh) = app.size();
         let ndc = [mouse.position.x, -mouse.position.y];
-        let target = (since_turned > 0.3 && app.still().is_none()).then(|| view.water_point(ndc, nw as f32 / nh as f32, FINGER_RADIUS + 0.02)).flatten();
-        finger.follow(target, mouse.strength > 1e-4, dt);
+        let pointed = (since_turned > 0.3 && app.still().is_none()).then(|| view.water_point(ndc, nw as f32 / nh as f32, FINGER_RADIUS + 0.02)).flatten();
+        finger.follow(pointed, mouse.strength > 1e-4, dt);
         app.lab.water.finger = finger.sphere;
 
         app.advance(&renderer, dt);

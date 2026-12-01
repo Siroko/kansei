@@ -563,15 +563,22 @@ impl Script {
 
 /// A random camera in the nave: mostly from along it (either end), at the demo's range of
 /// elevations and distances (a little wider), its target jittered, kept inside the banners.
+/// The training cameras' range beyond `ELEVATION` and `DISTANCE` (the page keeps its camera in
+/// it): from either end of the nave, at most this far round (rad); the point looked at moved
+/// along the nave and across it at most this far (m), and up or down this much (m).
+pub const VIEW_AZIMUTH_SPREAD: f32 = 0.6;
+pub const TARGET_SHIFT: [f32; 2] = [1.5, 0.35];
+pub const TARGET_RISE: [f32; 2] = [-0.15, 0.2];
+
 pub fn random_view(rng: &mut Rng) -> View {
-    let azimuth = if rng.chance(0.5) { 0.0 } else { std::f32::consts::PI } + rng.range(-0.6, 0.6);
+    let azimuth = if rng.chance(0.5) { 0.0 } else { std::f32::consts::PI } + rng.range(-VIEW_AZIMUTH_SPREAD, VIEW_AZIMUTH_SPREAD);
     let mut v = View::orbit(azimuth, rng.range(ELEVATION[0] - 0.03, ELEVATION[1] + 0.05), rng.range(DISTANCE[0] - 0.2, DISTANCE[1] + 0.3));
-    let (dx, dz) = (rng.range(-1.5, 1.5), rng.range(-0.35, 0.35));
+    let (dx, dz) = (rng.range(-TARGET_SHIFT[0], TARGET_SHIFT[0]), rng.range(-TARGET_SHIFT[1], TARGET_SHIFT[1]));
     for (k, d) in [(0, dx), (2, dz)] {
         v.target[k] += d;
         v.position[k] += d;
     }
-    v.target[1] += rng.range(-0.15, 0.2);
+    v.target[1] += rng.range(TARGET_RISE[0], TARGET_RISE[1]);
     v.in_nave()
 }
 

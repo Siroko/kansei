@@ -75,8 +75,9 @@ Build with `wasm-pack build --target web --release` here, serve this folder, ope
 | `orbit=0` | no slow swing before the first drag |
 | `perf=1` | Kansei's performance overlay (or the backquote key) |
 
-Controls: drag to orbit, wheel or pinch to zoom (within the range the network was trained on;
-the camera stays inside the nave). Moving the pointer across the water (Kansei's `MouseVectors`)
+Controls: drag to orbit, wheel or pinch to zoom, right or shift drag (two fingers) to pan, all
+within the range the training cameras covered (`scene::random_view`: from the nave's +x end
+within 34°, the point looked at moved up to 1.5 m along the nave), the camera inside the nave. Moving the pointer across the water (Kansei's `MouseVectors`)
 drags a fingertip through it (`water::Finger`: a sphere that pushes the water as the bodies do,
 dipped in while the pointer moves over the pool, wading after it at up to 1.2 m/s, lifted out
 when the pointer rests or leaves).
