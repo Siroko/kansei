@@ -55,11 +55,18 @@ pub const TILE_COLOR: [f32; 3] = [0.03, 0.14, 0.17];
 pub const GROUT_COLOR: [f32; 3] = [0.28, 0.31, 0.31];
 pub const TILE_VARIATION: f32 = 0.15;
 pub const COPING_COLOR: [f32; 3] = [0.5, 0.47, 0.42];
+/// The basin's stone: blocks `STONE` (m, along and across their course) in a running bond, their
+/// joints' half-width, colours and variation.
+pub const STONE: [f32; 2] = [0.42, 0.21];
+pub const STONE_JOINT: f32 = 0.004;
+pub const STONE_COLOR: [f32; 3] = [0.52, 0.46, 0.38];
+pub const JOINT_COLOR: [f32; 3] = [0.24, 0.21, 0.18];
+pub const STONE_VARIATION: f32 = 0.12;
 
 /// The camera orbit's range: elevation (radians) and distance (m) round `ORBIT_TARGET`.
-pub const ELEVATION: [f32; 2] = [0.33, 1.3];
+pub const ELEVATION: [f32; 2] = [0.25, 1.3];
 pub const DISTANCE: [f32; 2] = [2.6, 6.0];
-pub const ORBIT_TARGET: [f32; 3] = [0.0, -0.1, 0.0];
+pub const ORBIT_TARGET: [f32; 3] = [-0.6, -0.05, 0.0];
 
 /// What a pixel's surface is, as the network's one-hot inputs number them (0 is the sky): the
 /// pool's tiles, then every other diffuse surface (the basin's rim, Sponza, plinths).
@@ -67,9 +74,10 @@ pub const ID_TILES: u32 = 1;
 pub const ID_STONE: u32 = 2;
 
 /// How a surface's albedo is made (the input material's and Blender's switch): plain, the pool's
-/// mosaic, or a texture (Sponza's).
+/// mosaic, the basin's stone blocks, or a texture (Sponza's).
 pub const PATTERN_PLAIN: u32 = 0;
 pub const PATTERN_MOSAIC: u32 = 1;
+pub const PATTERN_STONE: u32 = 2;
 pub const PATTERN_TEXTURE: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,6 +320,8 @@ fn body(shape: Shape, finish: Finish, color: [f32; 3], roughness: f32, ior: f32,
 /// Ice's tint and index, and clear glass's.
 const ICE: ([f32; 3], f32) = ([0.86, 0.95, 1.0], 1.31);
 const GLASS: ([f32; 3], f32) = ([1.0, 1.0, 1.0], 1.5);
+/// A pale sea-green glass tint: the hero dragon's, so its glass reads.
+const SEA_GLASS: [f32; 3] = [0.8, 0.95, 0.91];
 const CHROME: [f32; 3] = [0.93, 0.93, 0.95];
 const GOLD: [f32; 3] = [1.0, 0.77, 0.34];
 const COPPER: [f32; 3] = [0.96, 0.64, 0.54];
@@ -345,9 +355,9 @@ impl Script {
         let still = Motion::still;
         let f = FLOOR_Y;
         let actors = vec![
-            // the centrepiece: the glass dragon on the floor beside the basin, side on to the
-            // nave
-            a(body(Shape::Dragon, Finish::Glass, GLASS.0, 0.0, GLASS.1, [0.62; 3]), still([-1.78, f + DRAGON_HALF_HEIGHT * 0.62, 0.0], [0.0, 1.45, 0.0])),
+            // the centrepiece: the dragon, of pale sea-green glass, on the floor beside the basin,
+            // side on to the nave
+            a(body(Shape::Dragon, Finish::Glass, SEA_GLASS, 0.0, GLASS.1, [0.62; 3]), still([-1.78, f + DRAGON_HALF_HEIGHT * 0.62, 0.0], [0.0, 1.45, 0.0])),
             // in the water: a chrome ball, a chunk of ice, a gold ring, a glass ball dipping in
             // and out, two ice cubes
             a(body(Shape::Sphere, Finish::Metal, CHROME, 0.03, 1.5, [0.14; 3]), Motion { base: [0.25, 0.0, 0.15], amp: [0.6, 0.12, 0.35], freq: [0.27, 0.83, 0.41], phase: [0.0, 0.4, 1.2], rot0: [0.0; 3], spin: [0.0; 3] }),
@@ -406,9 +416,8 @@ impl Script {
     /// A random scene around the demo's look for the training data: zero to four bodies in the
     /// water (floating, bobbing, sinking or resting on its floor), two to nine on the nave's floor
     /// (on it, on stone plinths or over it), each ice or glass, metal or clay, of any shape and
-    /// size, and a dragon in 45% of them; the sun mostly along the nave or high overhead (onto the
-    /// pool through the open roof), sometimes elsewhere (the pool in the arcades' shadow), sharp or
-    /// soft.
+    /// size, and a dragon in 45% of them; the sun along the nave or high overhead, onto the pool
+    /// through the open roof, sharp or soft.
     pub fn random(rng: &mut Rng) -> Self {
         let mut actors = Vec::new();
         if rng.chance(0.45) {
@@ -513,13 +522,12 @@ impl Script {
             };
             actors.push(Actor { body: body(shape, finish, color, roughness, ior, scale), motion });
         }
-        let along = rng.chance(0.65);
-        let (azimuth, elevation) = if along {
-            (if rng.chance(0.5) { 0.0 } else { std::f32::consts::PI } + rng.range(-0.35, 0.35), rng.range(0.8, 1.45))
-        } else if rng.chance(0.6) {
-            (rng.range(0.0, std::f32::consts::TAU), rng.range(1.2, 1.55))
+        // always into the nave through the open roof: along it, or high overhead (a sun the roof
+        // blocks leaves the scene near black: those were left out)
+        let (azimuth, elevation) = if rng.chance(0.7) {
+            (if rng.chance(0.5) { 0.0 } else { std::f32::consts::PI } + rng.range(-0.3, 0.3), rng.range(0.95, 1.45))
         } else {
-            (rng.range(0.0, std::f32::consts::TAU), rng.range(0.45, 1.2))
+            (rng.range(0.0, std::f32::consts::TAU), rng.range(1.25, 1.55))
         };
         let light = LightPath {
             azimuth,
@@ -629,6 +637,11 @@ mod tests {
         assert_eq!(value("GROUT_COLOR"), GROUT_COLOR);
         assert_eq!(value("TILE_VARIATION"), [TILE_VARIATION]);
         assert_eq!(value("COPING_COLOR"), COPING_COLOR);
+        assert_eq!(value("STONE"), STONE);
+        assert_eq!(value("STONE_JOINT"), [STONE_JOINT]);
+        assert_eq!(value("STONE_COLOR"), STONE_COLOR);
+        assert_eq!(value("JOINT_COLOR"), JOINT_COLOR);
+        assert_eq!(value("STONE_VARIATION"), [STONE_VARIATION]);
         assert_eq!(value("FLOOR_Y"), [FLOOR_Y]);
         assert_eq!(value("TORUS_TUBE"), [TORUS_TUBE]);
     }

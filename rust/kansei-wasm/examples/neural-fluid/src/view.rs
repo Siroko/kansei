@@ -9,7 +9,7 @@
 use bytemuck::{Pod, Zeroable};
 
 /// The display exposure (`training/nf/display.py`'s `EXPOSURE`).
-pub const EXPOSURE: f32 = 0.45;
+pub const EXPOSURE: f32 = 0.8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -233,6 +233,13 @@ impl Viewer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exposure_matches_the_python_display() {
+        let py = include_str!("../training/nf/display.py");
+        let line = py.lines().find(|l| l.starts_with("EXPOSURE = ")).expect("EXPOSURE in display.py");
+        assert_eq!(line["EXPOSURE = ".len()..].trim().parse::<f32>().unwrap(), super::EXPOSURE);
+    }
+
     #[test]
     fn view_wgsl_is_valid() {
         let module = naga::front::wgsl::parse_str(super::VIEW_WGSL).unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::VIEW_WGSL)));

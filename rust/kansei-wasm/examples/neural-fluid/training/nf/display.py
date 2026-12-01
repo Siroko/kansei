@@ -2,7 +2,7 @@
 the fitted ACES curve (Narkowicz), sRGB."""
 import numpy as np
 
-EXPOSURE = 0.45
+EXPOSURE = 0.8
 
 
 def aces(x):

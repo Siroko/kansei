@@ -80,6 +80,27 @@ fn mosaic(p: vec3f, n: vec3f) -> vec3f {
     return mix(TILE_COLOR * v, GROUT_COLOR, max(line.x, line.y));
 }
 
+// The basin's stone: blocks in a running bond on the face's plane (as the mosaic picks it), every
+// other course shifted half a block, joints box-filtered, each block's shade varied a little.
+// Blender's stone node group draws the same.
+fn stone(p: vec3f, n: vec3f) -> vec3f {
+    let a = abs(n);
+    var uv = p.xz;
+    if (a.x > a.y && a.x >= a.z) {
+        uv = p.zy;
+    } else if (a.z > a.y && a.z > a.x) {
+        uv = p.xy;
+    }
+    let row = floor(uv.y / STONE.y);
+    let x = uv.x + 0.5 * STONE.x * (row - 2.0 * floor(row * 0.5));
+    let col = floor(x / STONE.x);
+    let d = vec2f(abs(fract(x / STONE.x + 0.5) - 0.5) * STONE.x, abs(fract(uv.y / STONE.y + 0.5) - 0.5) * STONE.y);
+    let w = max(fwidth(uv), vec2f(1e-5));
+    let joint = 1.0 - smoothstep(vec2f(STONE_JOINT) - w, vec2f(STONE_JOINT) + w, d);
+    let v = 1.0 + STONE_VARIATION * sin(col * 1.7 + row * 2.9) * cos(col * 0.9 - row * 1.3);
+    return mix(STONE_COLOR * v, JOINT_COLOR, max(joint.x, joint.y));
+}
+
 @fragment
 fn fragment_main(in: VOut, @builtin(front_facing) front: bool) -> LayerOut {
     var n = normalize(in.normal);
@@ -92,6 +113,8 @@ fn fragment_main(in: VOut, @builtin(front_facing) front: bool) -> LayerOut {
     let texel = textureSample(albedo_map, albedo_sampler, in.uv);
     if (pattern == 1u) {
         albedo = mosaic(in.world, n);
+    } else if (pattern == 2u) {
+        albedo = stone(in.world, n);
     } else if (pattern == 3u) {
         if (texel.a < surface.extra.x) {
             discard;
@@ -153,6 +176,11 @@ fn input_wgsl() -> String {
         format!("const TILE_COLOR: vec3f = {};", wgsl_vec3(TILE_COLOR)),
         format!("const GROUT_COLOR: vec3f = {};", wgsl_vec3(GROUT_COLOR)),
         format!("const TILE_VARIATION: f32 = {TILE_VARIATION:?};"),
+        format!("const STONE: vec2f = vec2f({:?}, {:?});", STONE[0], STONE[1]),
+        format!("const STONE_JOINT: f32 = {STONE_JOINT:?};"),
+        format!("const STONE_COLOR: vec3f = {};", wgsl_vec3(STONE_COLOR)),
+        format!("const JOINT_COLOR: vec3f = {};", wgsl_vec3(JOINT_COLOR)),
+        format!("const STONE_VARIATION: f32 = {STONE_VARIATION:?};"),
     ];
     INPUT_WGSL.replace("KANSEI_CONSTANTS", &constants.join("\n"))
 }
@@ -536,7 +564,7 @@ pub fn water_indices() -> Vec<u32> {
 pub fn set_pieces() -> Vec<(&'static str, Geometry, Look)> {
     vec![
         ("pool", pool_mesh(), Look { id: ID_TILES, ..Look::stone(TILE_COLOR, PATTERN_MOSAIC) }),
-        ("coping", coping_mesh(), Look::stone(COPING_COLOR, PATTERN_PLAIN)),
+        ("coping", coping_mesh(), Look::stone(STONE_COLOR, PATTERN_STONE)),
     ]
 }
 

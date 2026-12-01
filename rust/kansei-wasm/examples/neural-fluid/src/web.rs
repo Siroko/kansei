@@ -122,8 +122,8 @@ pub async fn start(canvas_id: &str) -> Result<(), JsValue> {
         });
     }
     let target = Vec3::new(ORBIT_TARGET[0], ORBIT_TARGET[1], ORBIT_TARGET[2]);
-    let mut controls = CameraControls::from_canvas(canvas.element(), target, 4.4);
-    controls.set_elevation(0.75);
+    let mut controls = CameraControls::from_canvas(canvas.element(), target, 5.0);
+    controls.set_elevation(0.42);
     // (the controls' azimuth runs from +z toward +x: this looks along the nave from its +x end)
     controls.set_azimuth(std::f32::consts::FRAC_PI_2);
     let mut orbit = flag("orbit", true);

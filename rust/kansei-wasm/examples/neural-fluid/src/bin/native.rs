@@ -120,10 +120,10 @@ fn run(lab: &mut Lab, renderer: &Renderer, script: &Script, seconds: f32) {
     }
 }
 
-/// The camera of the held-out sequence at time `t`: from the nave's +x end, swinging a little
-/// from side to side, rising and falling.
+/// The camera of the held-out sequence at time `t`: low, from the nave's +x end looking along it
+/// to the dragon, swinging a little from side to side, rising and falling.
 pub fn sequence_view(t: f32) -> View {
-    View::orbit(0.3 * (0.1 * t).sin(), 0.75 + 0.25 * (0.15 * t).sin(), 4.4 + 0.8 * (0.12 * t).cos()).in_nave()
+    View::orbit(0.2 * (0.1 * t).sin(), 0.42 + 0.14 * (0.15 * t).sin(), 5.0 + 0.6 * (0.12 * t).cos()).in_nave()
 }
 
 /// The held-out test sequence: the example's own scene (`Script::demo`), its water run for 4 s,
@@ -415,7 +415,7 @@ mod window {
             let app = NeuralFluid::new(&renderer, renderer.presentation_format(), load_network(), w, h, load_sponza().0);
             let stills: Vec<String> = std::fs::read(stills_dir().join("stills.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
             let now = std::time::Instant::now();
-            self.running = Some(Running { window, renderer, app, azimuth: std::f32::consts::FRAC_PI_2, elevation: 0.75, distance: 4.4, stills, still: None, last: now, frames: 0, since: now });
+            self.running = Some(Running { window, renderer, app, azimuth: std::f32::consts::FRAC_PI_2, elevation: 0.42, distance: 5.0, stills, still: None, last: now, frames: 0, since: now });
         }
 
         fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {

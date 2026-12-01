@@ -70,20 +70,35 @@ def read_position(path):
     return np.stack([bx, bz, -by], -1)
 
 
-def prepare(data_dir, refs_dir):
-    """Write `<name>.t.f16` for every frame whose EXR exists; returns how many are ready."""
+# Frames darker than this (their mean displayed value, 0 to 1) are left out of training: a sun
+# the scene blocks leaves a frame near black, which teaches the network nothing about light.
+MIN_BRIGHTNESS = 0.12
+
+
+def prepare(data_dir, refs_dir, min_brightness=MIN_BRIGHTNESS):
+    """Write `<name>.t.f16` for every frame whose EXR exists and is bright enough; returns how
+    many are ready and lists the frames left out in `rejected.txt`."""
+    from .display import display
     ready = 0
+    rejected_path = os.path.join(data_dir, 'rejected.txt')
+    rejected = set(open(rejected_path).read().split()) if os.path.exists(rejected_path) else set()
     for name in frame_names(data_dir):
         out = os.path.join(data_dir, 'frames', name + '.t.f16')
         exr = os.path.join(refs_dir, name + '.exr')
         if os.path.exists(out):
             ready += 1
             continue
-        if not os.path.exists(exr):
+        if name in rejected or not os.path.exists(exr):
             continue
         rgb = read_exr(exr)
+        if display(rgb).mean() < min_brightness:
+            rejected.add(name)
+            continue
         np.clip(rgb, 0.0, 65000.0).transpose(2, 0, 1).astype(np.float16).tofile(out)
         ready += 1
+    with open(rejected_path, 'w') as f:
+        f.write('\n'.join(sorted(rejected)))
+    print(f'{len(rejected)} frames left out as too dark (mean display value under {min_brightness})', flush=True)
     return ready
 
 

@@ -204,6 +204,38 @@ def diffuse_from(tree, color_socket):
     tree.links.new(bsdf.outputs[0], out.inputs['Surface'])
 
 
+def stone_material():
+    """The basin's stone, as `world.rs`'s `stone` draws it: blocks in a running bond on the face's
+    plane, every other course shifted half a block, each block's shade varied by its course and
+    place in it."""
+    m = bpy.data.materials.new('Stone')
+    m.use_nodes = True
+    m.node_tree.nodes.clear()
+    n = Nodes(m.node_tree)
+    p, nn = object_coordinates(n)
+    ax, ay, az = (n.math('ABSOLUTE', nn[k]) for k in range(3))
+    xwall = n.math('MULTIPLY', n.math('GREATER_THAN', ax, ay), n.math('SUBTRACT', 1.0, n.math('LESS_THAN', ax, az)))
+    zwall = n.math('MULTIPLY', n.math('MULTIPLY', n.math('GREATER_THAN', az, ay), n.math('GREATER_THAN', az, ax)), n.math('SUBTRACT', 1.0, xwall))
+    floor = n.math('SUBTRACT', n.math('SUBTRACT', 1.0, xwall), zwall)
+    px, py, pz = p[0], p[1], p[2]
+    u = n.math('ADD', n.math('MULTIPLY', px, n.math('ADD', floor, zwall)), n.math('MULTIPLY', pz, xwall))
+    v = n.math('ADD', n.math('MULTIPLY', pz, floor), n.math('MULTIPLY', py, n.math('ADD', xwall, zwall)))
+    w, h = K.STONE
+    row = n.math('FLOOR', n.math('DIVIDE', v, h))
+    odd = n.math('SUBTRACT', row, n.math('MULTIPLY', 2.0, n.math('FLOOR', n.math('MULTIPLY', row, 0.5))))
+    x = n.math('ADD', u, n.math('MULTIPLY', odd, 0.5 * w))
+    col = n.math('FLOOR', n.math('DIVIDE', x, w))
+    dx = n.math('MULTIPLY', n.math('ABSOLUTE', n.math('SUBTRACT', n.fract(n.math('ADD', n.math('DIVIDE', x, w), 0.5)), 0.5)), w)
+    dz = n.math('MULTIPLY', n.math('ABSOLUTE', n.math('SUBTRACT', n.fract(n.math('ADD', n.math('DIVIDE', v, h), 0.5)), 0.5)), h)
+    joint = n.math('MAXIMUM', n.math('LESS_THAN', dx, K.STONE_JOINT), n.math('LESS_THAN', dz, K.STONE_JOINT))
+    wave = n.math('MULTIPLY', n.math('SINE', n.math('ADD', n.math('MULTIPLY', col, 1.7), n.math('MULTIPLY', row, 2.9))),
+                  n.math('COSINE', n.math('SUBTRACT', n.math('MULTIPLY', col, 0.9), n.math('MULTIPLY', row, 1.3))))
+    shade = n.math('ADD', 1.0, n.math('MULTIPLY', wave, K.STONE_VARIATION))
+    color = n.mix_color(joint, n.scale_color(K.STONE_COLOR, shade), K.JOINT_COLOR)
+    diffuse_from(m.node_tree, color)
+    return m
+
+
 def textured_material(name, image_path, base_color, alpha_cutoff):
     """Sponza's surfaces, as the input material draws them: diffuse, albedo the base colour times
     the texture; an alpha-masked texture is a hole where its alpha is under the cut-off."""
@@ -376,11 +408,12 @@ def setup(a, first):
         cy.denoising_use_gpu = True
     except AttributeError:
         pass
-    cy.max_bounces = 24
-    cy.diffuse_bounces = 5
+    cy.max_bounces = 32
+    cy.diffuse_bounces = 8
     cy.glossy_bounces = 8
     cy.transmission_bounces = 16
     cy.transparent_max_bounces = 8
+    # (the bounce limits are high so the sunlit floor and drapes light the arcades visibly)
     cy.caustics_reflective = True
     cy.caustics_refractive = True
     cy.blur_glossy = 0.0
@@ -417,7 +450,7 @@ def setup(a, first):
     root = bpy.data.objects.new('Kansei', None)
     sc.collection.objects.link(root)
     root.rotation_euler = (math.pi / 2, 0.0, 0.0)
-    pieces = (('pool', mosaic_material()), ('coping', diffuse_material('Coping', K.COPING_COLOR)))
+    pieces = (('pool', mosaic_material()), ('coping', stone_material()))
     meshes = {name: read_mesh(os.path.join(a.data, 'meshes', f'{name}.bin')) for name in SHAPES + ('water',) + tuple(p[0] for p in pieces)}
     for name, material in pieces:
         ob = link(name.title(), make_mesh(name, *meshes[name]), root)
