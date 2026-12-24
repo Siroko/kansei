@@ -423,6 +423,8 @@ pub(crate) struct RtReflectParamsGpu {
     glass_samples: u32,
     indirect_scale: f32,
     lamp_roughness: f32,
+    rough_samples: u32,
+    _pad: [u32; 3],
 }
 
 enum Source {
@@ -525,6 +527,10 @@ pub struct RtReflectionsEffect {
     /// `RtLocalLightsEffect` gives their highlights (its `mirror_roughness`): a ray that finds a
     /// small lamp by chance is a speck of light.
     pub lamp_roughness: f32,
+    /// The traced pixels a rough surface's pixel gathers (up to 32), over as much of the screen as its
+    /// lobe spreads there: its reflection without grain, sharp still where a thing stands on it. 0
+    /// (the default) blends the four nearest, whose grain shows on satin.
+    pub rough_samples: u32,
     /// Glass drawn before the reflections (`set_glass`).
     glass: Option<RtGlass>,
     /// The spot lights the hits the camera doesn't see are lit by (`set_spot_lights`).
@@ -594,6 +600,7 @@ impl RtReflectionsEffect {
             hit_indirect: true,
             hit_indirect_scale: 1.0,
             lamp_roughness: 0.0,
+            rough_samples: 0,
             glass: None,
             spot_lights: None,
             lights: (0, Vec::new()),
@@ -990,6 +997,8 @@ impl PostProcessingEffect for RtReflectionsEffect {
             glass_samples: self.glass.map_or(1, |g| g.samples.max(1)),
             indirect_scale: self.hit_indirect_scale.max(0.0),
             lamp_roughness: self.lamp_roughness.max(0.0),
+            rough_samples: self.rough_samples.min(32),
+            _pad: [0; 3],
         };
         queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&params));
         let current = (self.frame % 2) as usize;

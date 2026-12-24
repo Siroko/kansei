@@ -3,7 +3,9 @@
 //! every floor pixel whose reflected ray the CPU finds hitting the box is red, and every one whose
 //! ray misses it is not: the GBuffer's F0, the reflected rays, the grid's hits lit by the voxels,
 //! the upsampling and the accumulation together. The lit view leaves surfaces with no F0 as they
-//! were, and the voxel cone alone smears the box. Skipped (passes) when no adapter is available.
+//! were, and the voxel cone alone smears the box. A satin floor's reflection has less grain where
+//! its pixels gather their neighbours' rays (`rough_samples`), and as much light. Skipped (passes)
+//! when no adapter is available.
 
 use glam::{Vec3 as GVec3, Vec4Swizzles};
 use kansei_core::cameras::Camera;
@@ -27,8 +29,12 @@ fn renderer() -> Option<Renderer> {
     Some(renderer)
 }
 
-/// An unlit surface: its colour, normal, albedo, and an F0 and roughness for the reflections.
+/// An unlit surface: its colour, normal, albedo, and an F0 for the reflections, smooth.
 fn material(color: [f32; 3], f0: f32) -> Material {
+    rough_material(color, f0, 0.0)
+}
+
+fn rough_material(color: [f32; 3], f0: f32, roughness: f32) -> Material {
     let code = format!(
         r#"{GBUFFER_OUT_WGSL}
 struct Surface {{ color: vec4<f32> }};
@@ -47,7 +53,7 @@ fn vertex_main(@location(0) position: vec4<f32>, @location(1) normal: vec3<f32>)
 }}
 @fragment
 fn fragment_main(in: VOut) -> KanseiGBufferOut {{
-    return kansei_gbuffer_out_specular(surface.color.rgb, vec3<f32>(0.0), normalize(in.normal), surface.color.rgb, surface.color.w, 0.0);
+    return kansei_gbuffer_out_specular(surface.color.rgb, vec3<f32>(0.0), normalize(in.normal), surface.color.rgb, surface.color.w, {roughness:?});
 }}
 "#
     );
@@ -302,4 +308,69 @@ fn the_sky_in_the_mirror_comes_from_the_environment() {
     eprintln!("the strip in the mirror: {sharp} from the cubemap, {blurred} from the SH");
     assert!(sharp > 20.0, "the cubemap reflects the strip sharp: {sharp}");
     assert!(blurred < 0.5 * sharp, "the SH blurs it: {blurred}");
+}
+
+/// The mirror image of the glowing box in a satin floor after `frames` frames, or (`all`) its mean
+/// over them.
+fn satin_floor(frames: usize, all: bool, set: impl Fn(&mut RtReflectionsEffect)) -> Option<Vec<[f32; 4]>> {
+    let mut renderer = renderer()?;
+    renderer.enable_voxel_gi(SceneVoxelGiOptions { quality: VoxelGiQuality::Medium, bounds_min: [-2.0, -0.5, -2.0], bounds_max: [2.0, 1.5, 2.0], ..Default::default() });
+    renderer.enable_rt_grid(SceneRtGridOptions { grid: RtGridOptions { dims: [64, 32, 64], cell: 4.0 / 64.0, fixed_origin: Some(glam::Vec3::new(-2.0, -0.5, -2.0)), ..Default::default() }, ..Default::default() });
+    let mut scene = Scene::new();
+    let mut floor = Renderable::new(BoxGeometry::new(6.0, 0.2, 6.0), rough_material([0.02, 0.02, 0.02], 1.0, 0.45)).with_rt(RtSurface::new([0.02; 3]));
+    floor.object.set_position(0.0, -0.1, 0.0);
+    scene.add(SceneNode::Renderable(floor));
+    let mut glow = Renderable::new(BoxGeometry::new(2.0 * BOX_HALF, 2.0 * BOX_HALF, 2.0 * BOX_HALF), material([1.0, 0.1, 0.1], 0.0))
+        .with_gi(GiSurface::new([0.8, 0.1, 0.1]).with_emission([3.0, 0.1, 0.1]))
+        .with_rt(RtSurface::new([0.8, 0.1, 0.1]));
+    glow.object.set_position(BOX_CENTRE.x, BOX_CENTRE.y, BOX_CENTRE.z);
+    scene.add(SceneNode::Renderable(glow));
+    let gbuffer = GBuffer::new(renderer.device(), W, H, 1);
+    let mut camera = camera();
+    let output = renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let output_view = output.create_view(&Default::default());
+    let mut effect = RtReflectionsEffect::with_volume(renderer.voxel_gi().unwrap().volume(), renderer.rt_grid().unwrap().handle(), RtReflectionsOptions { max_distance: 10.0, ..Default::default() });
+    effect.view = RtReflectionsView::Mirror;
+    set(&mut effect);
+    let mut sum = vec![[0.0; 4]; (W * H) as usize];
+    for _ in 0..frames {
+        renderer.render_scene_offscreen(&mut scene, &mut camera, &gbuffer);
+        let mut encoder = renderer.device().create_command_encoder(&Default::default());
+        effect.render(renderer.device(), renderer.queue(), &mut encoder, &gbuffer, &gbuffer.color_view, &gbuffer.depth_view, &output_view, &camera, W, H);
+        renderer.queue().submit(Some(encoder.finish()));
+        if all {
+            for (s, c) in sum.iter_mut().zip(read_rgba16(&renderer, &output)) {
+                *s = std::array::from_fn(|k| s[k] + c[k] / frames as f32);
+            }
+        }
+    }
+    Some(if all { sum } else { read_rgba16(&renderer, &output) })
+}
+
+#[test]
+fn a_satin_floor_gathers_its_neighbours_rays() {
+    let Some(four) = satin_floor(40, false, |_| {}) else { return eprintln!("no GPU adapter: skipping") };
+    let twelve = satin_floor(40, false, |e| e.rough_samples = 12).unwrap();
+    // the rays alone, no history: their mean over many frames is what both are after
+    let rays = satin_floor(240, true, |e| e.temporal_blend = 1.0).unwrap();
+    // the floor in front of the box, where the box's blurred reflection is
+    let near: Vec<(usize, usize)> = (H as usize * 6 / 10..H as usize - 2).flat_map(|y| (W as usize / 4..W as usize * 3 / 4).map(move |x| (x, y))).collect();
+    let at = |image: &[[f32; 4]], x: usize, y: usize| image[y * W as usize + x][0];
+    // its grain: how far a pixel is from the mean of the four beside it
+    let grain = |image: &[[f32; 4]]| (near.iter().map(|&(x, y)| (at(image, x, y) - 0.25 * (at(image, x - 1, y) + at(image, x + 1, y) + at(image, x, y - 1) + at(image, x, y + 1))).powi(2)).sum::<f32>() / near.len() as f32).sqrt();
+    let light = |image: &[[f32; 4]]| near.iter().map(|&(x, y)| at(image, x, y)).sum::<f32>() / near.len() as f32;
+    eprintln!("grain {:.4} from the four nearest rays, {:.4} from twelve gathered; light {:.4}, {:.4}, the rays' own {:.4}", grain(&four), grain(&twelve), light(&four), light(&twelve), light(&rays));
+    assert!(light(&rays) > 0.05, "the box shows in the floor");
+    assert!(grain(&twelve) < 0.75 * grain(&four), "less grain");
+    let off = |image: &[[f32; 4]]| (light(image) / light(&rays) - 1.0).abs();
+    assert!(off(&twelve) < 0.1 && off(&twelve) <= off(&four), "the light the rays bring");
 }
