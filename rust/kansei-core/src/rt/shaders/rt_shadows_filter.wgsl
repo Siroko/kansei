@@ -95,13 +95,59 @@ fn temporal(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) gro
     if (wsum > 1e-3) {
         ha /= wsum;
         hb /= wsum;
+        let several = sp.movingRays > 1u;
+        if (several) {
+            // a shadow that moved: where the rays' mean over the 3 x 3 texels round this one is off
+            // the history's over the same by more than chance (two of its standard errors), the
+            // history goes along with it and counts for fewer frames. (A still shadow's edge is in
+            // both means, and stays as sharp as it was.)
+            let there = vec2i(round((prevUv * sp.fullSize - 0.5) / f32(sp.downscale)));
+            let here = vec2i(t) - corner;
+            var newA = vec4f(0.0);
+            var newB = vec4f(0.0);
+            var oldA = vec4f(0.0);
+            var oldB = vec4f(0.0);
+            var m = 0.0;
+            for (var k = 0; k < 9; k++) {
+                let o = vec2i(k % 3 - 1, k / 3 - 1);
+                let q = there + o;
+                let at = (here.y + o.y) * 12 + here.x + o.x;
+                if (any(q < vec2i(0)) || any(q > last) || nearLit[at] == 0.0) { continue; }
+                let pg = textureLoad(prevGuide, q, 0);
+                if (pg.z <= 0.0 || abs(pg.z - clip.w) > tolerance) { continue; }
+                newA += nearA[at];
+                oldA += textureLoad(prevA, q, 0);
+                if (sp.numLights > 4u) {
+                    newB += nearB[at];
+                    oldB += textureLoad(prevB, q, 0);
+                }
+                m += 1.0;
+            }
+            if (m > 3.0) {
+                let rays = m * max(g.w, 1.0);
+                let offA = (newA - oldA) / m;
+                let offB = (newB - oldB) / m;
+                let midA = saturate((newA + oldA) / (2.0 * m));
+                let midB = saturate((newB + oldB) / (2.0 * m));
+                let followA = saturate(6.0 * (abs(offA) - 2.0 * sqrt(midA * (1.0 - midA) / rays) - 0.02));
+                let followB = saturate(6.0 * (abs(offB) - 2.0 * sqrt(midB * (1.0 - midB) / rays) - 0.02));
+                ha = saturate(ha + offA * followA);
+                hb = saturate(hb + offB * followB);
+                let most = max(followA, followB);
+                len *= 1.0 - 0.85 * max(max(most.x, most.y), max(most.z, most.w));
+            }
+        }
         // the history held near this frame's rays round the texel (5 x 5, each lit or not), so a
         // caster that moves leaves no trail of its shadow: within their mean give or take their
         // spread (sqrt(v (1 - v)), and 2 / n, where the rays all agree but the light may not be
         // quite whole); a history moved by more than 0.1 starts over (more of the frame, and of
-        // the wavelet). A still penumbra's history lies within its rays' spread and is kept.
+        // the wavelet). A still penumbra's history lies within its rays' spread and is kept. (Texels
+        // that take several rays hold their mean, and those spread less than single rays do: theirs
+        // is measured, or what a shadow left behind would stay within it.)
         var sumA = vec4f(0.0);
         var sumB = vec4f(0.0);
+        var squareA = vec4f(0.0);
+        var squareB = vec4f(0.0);
         var n = 0.0;
         let here = vec2i(t) - corner;
         for (var k = 0; k < 25; k++) {
@@ -109,12 +155,16 @@ fn temporal(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) gro
             let at = q.y * 12 + q.x;
             sumA += nearA[at];
             sumB += nearB[at];
+            squareA += nearA[at] * nearA[at];
+            squareB += nearB[at] * nearB[at];
             n += nearLit[at];
         }
         let meanA = sumA / n;
         let meanB = select(b, sumB / n, sp.numLights > 4u);
-        let boxA = sqrt(saturate(meanA * (1.0 - meanA))) + 2.0 / n;
-        let boxB = sqrt(saturate(meanB * (1.0 - meanB))) + 2.0 / n;
+        let spreadA = select(meanA * (1.0 - meanA), squareA / n - meanA * meanA, several);
+        let spreadB = select(meanB * (1.0 - meanB), squareB / n - meanB * meanB, several && sp.numLights > 4u);
+        let boxA = sqrt(saturate(spreadA)) + 2.0 / n;
+        let boxB = sqrt(saturate(spreadB)) + 2.0 / n;
         let heldA = clamp(ha, meanA - boxA, meanA + boxA);
         let heldB = clamp(hb, meanB - boxB, meanB + boxB);
         let da = abs(heldA - ha);
@@ -141,6 +191,15 @@ fn temporal(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) gro
 @group(0) @binding(16) var filtA : texture_storage_2d<rgba16float, write>;
 @group(0) @binding(17) var filtB : texture_storage_2d<rgba16float, write>;
 
+fn shShort(frames: f32) -> f32 { return saturate(1.0 - (frames - 1.0) / 11.0); }
+
+// How far off (squared) a history of `frames` frames' rays may be whose mean is `v`. A short one's
+// few rays may all agree by chance: it is taken for half lit, the most they can be off.
+fn shMeanVariance(v: vec4f, frames: f32) -> vec4f {
+    let rays = f32(sp.movingRays) * clamp(frames, 1.0, 2.0 / sp.temporalAlpha - 1.0);
+    return max(v * (1.0 - v), vec4f(mix(0.02, 0.25, shShort(frames)))) / rays;
+}
+
 @compute @workgroup_size(8, 8)
 fn atrous(@builtin(global_invocation_id) id: vec3u) {
     let t = vec2i(id.xy);
@@ -155,12 +214,23 @@ fn atrous(@builtin(global_invocation_id) id: vec3u) {
     }
     let n = shDecodeNormal(g.xy);
     // a long history needs less of the wavelet
-    let strength = clamp(1.5 - g.w / 12.0, 0.25, 1.0);
+    var strength = clamp(1.5 - g.w / 12.0, 0.25, 1.0);
+    // several rays: the wavelet evens out what chance explains, and leaves what is more than that,
+    // the penumbra the rays found: a neighbour counts by how far off it is next to the deviation of
+    // the difference of the two histories' means
+    let several = sp.movingRays > 1u;
+    let varA = shMeanVariance(ca, g.w);
+    let varB = shMeanVariance(cb, g.w);
+    if (several) {
+        // the widest step: only the short histories
+        strength = select(1.0, shShort(g.w), sp.stepWidth >= 4u);
+    }
     // the 3 x 3 B-spline: 1/2 at the centre, 1/4 each side, each way
     let kernel = array<f32, 2>(0.5, 0.25);
     var sa = ca * 0.25;
     var sb = cb * 0.25;
-    var wsum = 0.25;
+    var wa = vec4f(0.25);
+    var wb = vec4f(0.25);
     let step = i32(sp.stepWidth);
     let last = vec2i(sp.traceSize) - 1;
     for (var dy = -1; dy <= 1; dy++) {
@@ -173,11 +243,20 @@ fn atrous(@builtin(global_invocation_id) id: vec3u) {
             let wn = pow(max(dot(shDecodeNormal(gq.xy), n), 0.0), sp.phiNormal);
             let wz = exp(-abs(gq.z - g.z) / (sp.phiDepth * g.z * f32(step) * 0.02 + 1e-4));
             let w = kernel[abs(dx)] * kernel[abs(dy)] * wn * wz * strength;
-            sa += w * textureLoad(inA, q, 0);
-            sb += w * textureLoad(inB, q, 0);
-            wsum += w;
+            let qa = textureLoad(inA, q, 0);
+            let qb = textureLoad(inB, q, 0);
+            var ea = vec4f(w);
+            var eb = vec4f(w);
+            if (several) {
+                ea *= exp(-abs(qa - ca) / (2.0 * sqrt(varA + shMeanVariance(qa, gq.w)) + 0.005));
+                eb *= exp(-abs(qb - cb) / (2.0 * sqrt(varB + shMeanVariance(qb, gq.w)) + 0.005));
+            }
+            sa += ea * qa;
+            sb += eb * qb;
+            wa += ea;
+            wb += eb;
         }
     }
-    textureStore(filtA, t, sa / wsum);
-    textureStore(filtB, t, sb / wsum);
+    textureStore(filtA, t, sa / wa);
+    textureStore(filtB, t, sb / wb);
 }
