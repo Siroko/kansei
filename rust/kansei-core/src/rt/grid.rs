@@ -1284,8 +1284,9 @@ impl RtGrid {
         self.gather_sources(device, queue, encoder, &sources);
     }
 
-    /// `gather` for the crate's sources: each source's dispatch sized on the GPU from its count
-    /// (`prepare`), then the gathers, dispatched indirectly.
+    /// `gather` for the crate's sources: a mesh placed a known number of times dispatched as it is;
+    /// the others' dispatches sized on the GPU from their counts (`prepare`) first, then dispatched
+    /// indirectly.
     pub(crate) fn gather_sources(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, sources: &[GatherSource]) {
         let Some((k, false)) = self.building else { panic!("RtGrid::gather once a build, between begin and finish") };
         self.building = Some((k, true));
@@ -1383,17 +1384,23 @@ impl RtGrid {
         }
         let gather = &layer.bind_groups.as_ref().unwrap().2;
         let mut pass = timed_pass(encoder, if k == STATIC { "Rt/Gather" } else { "Rt/GatherMoving" });
-        pass.set_pipeline(&self.gather_prepare);
-        pass.set_bind_group(0, layer.gather_dispatch_group.as_ref().unwrap(), &[]);
-        for (slot, key) in keys.iter().enumerate() {
-            pass.set_bind_group(1, &layer.source_groups[key], &[(slot as u64 * SOURCE_STRIDE) as u32]);
-            pass.dispatch_workgroups(1, 1, 1);
+        let known: Vec<Option<[u32; 3]>> = sources.iter().map(known_dispatch).collect();
+        if known.iter().any(Option::is_none) {
+            pass.set_pipeline(&self.gather_prepare);
+            pass.set_bind_group(0, layer.gather_dispatch_group.as_ref().unwrap(), &[]);
+            for (slot, key) in keys.iter().enumerate().filter(|(slot, _)| known[*slot].is_none()) {
+                pass.set_bind_group(1, &layer.source_groups[key], &[(slot as u64 * SOURCE_STRIDE) as u32]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
         }
         pass.set_bind_group(0, gather, &[]);
         for (slot, (key, pipeline)) in keys.iter().zip(&pipelines).enumerate() {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(1, &layer.source_groups[key], &[(slot as u64 * SOURCE_STRIDE) as u32]);
-            pass.dispatch_workgroups_indirect(&layer.gather_dispatch, slot as u64 * 16);
+            match known[slot] {
+                Some([x, y, z]) => pass.dispatch_workgroups(x, y, z),
+                None => pass.dispatch_workgroups_indirect(&layer.gather_dispatch, slot as u64 * 16),
+            }
         }
     }
 
@@ -1590,6 +1597,15 @@ fn source_key(s: &GatherSource) -> SourceKey {
 /// A bind group entry for the whole of `buffer`.
 fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() }
+}
+
+/// The workgroups `rt_gather.wgsl`'s `prepare` gives a source whose count the CPU knows (64 triangles
+/// each, a row a record, 65535 rows a layer); `None` where only the GPU knows it.
+fn known_dispatch(s: &GatherSource) -> Option<[u32; 3]> {
+    match (&s.mesh, &s.count) {
+        (GatherMesh::Mesh { triangles, .. }, GatherCount::Fixed(n)) => Some([if *n > 0 { triangles.div_ceil(64) } else { 0 }, (*n).min(65535), n.div_ceil(65535)]),
+        _ => None,
+    }
 }
 
 /// A compute pass timed by the profiler as `label`.
