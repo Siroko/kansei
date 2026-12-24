@@ -139,6 +139,8 @@ pub struct Renderer {
     surface: Option<wgpu::Surface<'static>>,
     surface_config: Option<wgpu::SurfaceConfiguration>,
     presentation_format: wgpu::TextureFormat,
+    /// `render_with_postprocessing` draws here instead of the surface (`set_frame_target`).
+    frame_target: Option<wgpu::Texture>,
     // Depth texture for the canvas render path
     depth_texture: Option<wgpu::Texture>,
     depth_view: Option<wgpu::TextureView>,
@@ -262,6 +264,7 @@ impl Renderer {
             surface: None,
             surface_config: None,
             presentation_format: wgpu::TextureFormat::Bgra8Unorm,
+            frame_target: None,
             depth_texture: None,
             depth_view: None,
             msaa_texture: None,
@@ -446,7 +449,8 @@ impl Renderer {
     }
 
     /// Initialize without a surface, for offscreen work: `render_to_gbuffer`, impostor bakes,
-    /// tests. `render` and `render_with_postprocessing` need a surface.
+    /// tests. `render` needs a surface; `render_with_postprocessing` a surface or a frame target
+    /// (`set_frame_target`).
     #[doc(hidden)]
     pub async fn initialize_headless(&mut self, adapter: &wgpu::Adapter) {
         self.adapter_info = Some(adapter.get_info());
@@ -949,6 +953,19 @@ impl Renderer {
                 None
             }
         }
+    }
+
+    /// Draw the frames of `render_with_postprocessing` into a texture instead of the surface
+    /// (None, the default: the surface): stills, frame sequences and tests from a renderer
+    /// without a window (`initialize_headless`), through the whole chain with its histories, one
+    /// call a frame as on screen. The texture is of `presentation_format()`, the renderer's size
+    /// (`width()` x `height()`) and RENDER_ATTACHMENT usage (with COPY_SRC to read it back).
+    pub fn set_frame_target(&mut self, target: Option<wgpu::Texture>) {
+        self.frame_target = target;
+    }
+
+    pub fn frame_target(&self) -> Option<&wgpu::Texture> {
+        self.frame_target.as_ref()
     }
 
     pub fn width(&self) -> u32 { self.config.width }
@@ -3376,14 +3393,20 @@ impl Renderer {
 
         // Get surface texture for blit
         let t = crate::profiling::cpu_scope("frame/surface");
-        // no surface texture (occluded, timed out, outdated): the GBuffer is drawn but nothing
-        // is shown, and the camera's frame doesn't end, so the next one's motion vectors (and
-        // TAA's history) still reach back to the last frame shown
-        let Some(output) = self.acquire_surface_texture() else {
-            crate::profiling::end_frame(self.device.as_ref().unwrap(), self.queue.as_ref().unwrap());
-            return;
+        // the offscreen target, or the surface's texture; with neither (occluded, timed out,
+        // outdated) the GBuffer is drawn but nothing is shown, and the camera's frame doesn't end,
+        // so the next one's motion vectors (and TAA's history) still reach back to the last frame
+        // shown
+        let (canvas_view, output) = match &self.frame_target {
+            Some(texture) => (texture.create_view(&Default::default()), None),
+            None => {
+                let Some(output) = self.acquire_surface_texture() else {
+                    crate::profiling::end_frame(self.device.as_ref().unwrap(), self.queue.as_ref().unwrap());
+                    return;
+                };
+                (output.texture.create_view(&Default::default()), Some(output))
+            }
         };
-        let canvas_view = output.texture.create_view(&Default::default());
         drop(t);
 
         // the ray tracing grid ready for the effects' traces (the hardware backend's TLAS)
@@ -3394,9 +3417,10 @@ impl Renderer {
         // Run post-processing chain + blit
         volume.render(camera, &canvas_view, width, height);
 
-        let t = crate::profiling::cpu_scope("frame/present");
-        self.queue.as_ref().unwrap().present(output);
-        drop(t);
+        if let Some(output) = output {
+            let _t = crate::profiling::cpu_scope("frame/present");
+            self.queue.as_ref().unwrap().present(output);
+        }
         camera.end_frame();
         crate::profiling::end_frame(self.device.as_ref().unwrap(), self.queue.as_ref().unwrap());
     }
