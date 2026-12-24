@@ -11,7 +11,10 @@
 //! - a tinted core takes its colour from the light through it;
 //! - a rolling marble's tile, cleared and fed one frame of photons each frame, is already smooth,
 //!   and moving the marble a texel or a fraction of one moves its caustics without changing them
-//!   (no crawling).
+//!   (no crawling);
+//! - under a low sun or a low lamp, whose photons land further apart along the slant, a rolling
+//!   marble's long shadow is as smooth;
+//! - the light a rolling marble's glass reflects (a few photons, each of many's light) is a glow.
 //!
 //! Under a spot light straight above and under a slanting sun. Through the grid's cells and,
 //! where the adapter has ray queries, through hardware ray queries (`RtBackend::Hardware`).
@@ -114,6 +117,9 @@ fn read_layer(renderer: &Renderer, texture: &wgpu::Texture, layer: u32, dims: [u
 struct Tile {
     texel: f32,
     texels: Vec<[f32; 4]>,
+    /// the light it adds and the light it takes away alone (green)
+    added: Vec<f32>,
+    taken: Vec<f32>,
     /// the history it holds
     history: u32,
     /// world xz of each texel's centre
@@ -122,7 +128,7 @@ struct Tile {
 
 /// The marble (index `ior`; `core`: a tinted sphere of half its radius inside it) on the floor at
 /// x = `x`, `frames` frames of the shadows and the caustics.
-fn run(backend: RtBackend, sun: bool, ior: f32, core: Option<[f32; 3]>, frames: usize, x: f32) -> Option<Tile> {
+fn run(backend: RtBackend, sun: Option<GVec3>, ior: f32, core: Option<[f32; 3]>, frames: usize, x: f32) -> Option<Tile> {
     let mut renderer = renderer()?;
     renderer.enable_rt_grid(SceneRtGridOptions { grid: RtGridOptions { dims: [64, 32, 64], cell: 0.4 / 64.0, fixed_origin: Some(glam::Vec3::new(-0.2, -0.05, -0.2)), backend, ..Default::default() }, ..Default::default() });
     let mut scene = Scene::new();
@@ -138,9 +144,9 @@ fn run(backend: RtBackend, sun: bool, ior: f32, core: Option<[f32; 3]>, frames: 
         scene.add(SceneNode::Renderable(inner));
     }
     let spot = SpotLight::new(Vec3::new(0.0, LAMP, 0.0), Vec3::new(0.0, -1.0, 0.0), Vec3::new(1.0, 1.0, 1.0), CANDELA, 100.0, 50f32.to_radians(), 60f32.to_radians());
-    let d = SUN_DIR.normalize();
+    let d = sun.unwrap_or(SUN_DIR).normalize();
     let sunlight = DirectionalLight::new(Vec3::new(d.x, d.y, d.z), Vec3::new(1.0, 1.0, 1.0), SUN);
-    scene.add(SceneNode::Light(if sun { Light::Directional(sunlight) } else { Light::Spot(spot) }));
+    scene.add(SceneNode::Light(if sun.is_some() { Light::Directional(sunlight) } else { Light::Spot(spot) }));
     let gbuffer = GBuffer::new(renderer.device(), W, H, 1);
     let mut camera = Camera::new(50.0, 0.01, 10.0, W as f32 / H as f32);
     camera.set_position(0.0, 0.08, 0.08);
@@ -184,14 +190,15 @@ fn run(backend: RtBackend, sun: bool, ior: f32, core: Option<[f32; 3]>, frames: 
     let [added, taken] = caustics.map_layers(0, 0).map(|layer| read_layer(&renderer, caustics.map_texture(), layer, dims));
     let texels = added.iter().zip(&taken).map(|(a, t)| [a[0] + t[0], a[1] + t[1], a[2] + t[2], a[3]]).collect();
     let centres = (0..dims[0] * dims[1]).map(|i| [min[0] + ((i % dims[0]) as f32 + 0.5) * texel, min[1] + ((i / dims[0]) as f32 + 0.5) * texel]).collect();
-    Some(Tile { texel, texels, history, centres })
+    let [added, taken] = [added, taken].map(|layer| layer.iter().map(|t| t[1]).collect());
+    Some(Tile { texel, texels, added, taken, history, centres })
 }
 
 /// The light's flux into the marble (lm): the spot light's intensity times the solid angle the
 /// sphere fills, seen from the lamp (inside the cone's full intensity), or the sun's illuminance
 /// times its cross-section.
-fn flux_into_marble(sun: bool) -> f32 {
-    if sun {
+fn flux_into_marble(sun: Option<GVec3>) -> f32 {
+    if sun.is_some() {
         return SUN * std::f32::consts::PI * RADIUS * RADIUS;
     }
     let d = LAMP - RADIUS;
@@ -199,20 +206,17 @@ fn flux_into_marble(sun: bool) -> f32 {
 }
 
 /// The direct light on the floor under the lamp or the sun (lux).
-fn direct_under_lamp(sun: bool) -> f32 {
-    if sun {
-        return SUN * -SUN_DIR.normalize().y;
+fn direct_under_lamp(sun: Option<GVec3>) -> f32 {
+    if let Some(d) = sun {
+        return SUN * -d.normalize().y;
     }
     CANDELA / (LAMP * LAMP)
 }
 
 /// Where the marble's shadow is centred on the floor (x, z) for a marble at x: under it, or along
 /// the sun's slant from its centre.
-fn shadow_centre(sun: bool, x: f32) -> [f32; 2] {
-    if !sun {
-        return [x, 0.0];
-    }
-    let d = SUN_DIR.normalize();
+fn shadow_centre(sun: Option<GVec3>, x: f32) -> [f32; 2] {
+    let Some(d) = sun.map(|d| d.normalize()) else { return [x, 0.0] };
     let s = RADIUS / -d.y;
     [x + d.x * s, d.z * s]
 }
@@ -233,8 +237,8 @@ fn rings(tile: &Tile, at: [f32; 2]) -> ([f32; 16], f32) {
     (sums.map(|(s, n)| s / n.max(1) as f32), rms)
 }
 
-fn conservation(backend: RtBackend, sun: bool) {
-    eprintln!("{}", if sun { "under the sun" } else { "under the spot light" });
+fn conservation(backend: RtBackend, sun: Option<GVec3>) {
+    eprintln!("{}", if sun.is_some() { "under the sun" } else { "under the spot light" });
     // index 1: no change at all
     let Some(tile) = run(backend, sun, 1.0, None, 8, 0.0) else { return eprintln!("no GPU adapter: skipping") };
     assert_eq!(tile.history, 8, "a still marble's tile accumulates");
@@ -307,20 +311,73 @@ fn conservation(backend: RtBackend, sun: bool) {
 
 #[test]
 fn caustics_through_the_grid_conserve_light() {
-    conservation(RtBackend::Software, false);
+    conservation(RtBackend::Software, None);
 }
 
 #[test]
 fn caustics_through_hardware_ray_queries_conserve_light() {
-    conservation(RtBackend::Hardware, false);
+    conservation(RtBackend::Hardware, None);
 }
 
 #[test]
 fn sun_caustics_through_the_grid_conserve_light() {
-    conservation(RtBackend::Software, true);
+    conservation(RtBackend::Software, Some(SUN_DIR));
 }
 
 #[test]
 fn sun_caustics_through_hardware_ray_queries_conserve_light() {
-    conservation(RtBackend::Hardware, true);
+    conservation(RtBackend::Hardware, Some(SUN_DIR));
+}
+
+/// The light the marble's glass reflects onto the floor before it, on the sun's side, after `frames`
+/// frames: its mean, and how far its texels stray from it, both of the direct light.
+fn reflected_before_the_marble(backend: RtBackend, frames: usize) -> Option<(f32, f32)> {
+    let sun = GVec3::new(0.8, -0.5, 0.6);
+    let tile = run(backend, Some(sun), 1.5, None, frames, 0.0)?;
+    let before = |c: &[f32; 2]| (0.8 * c[0] + 0.6 * c[1]) < 0.0 && (1.1 * RADIUS..1.5 * RADIUS).contains(&c[0].hypot(c[1]));
+    let direct = direct_under_lamp(Some(sun));
+    let light: Vec<f32> = tile.added.iter().zip(&tile.centres).filter(|(_, c)| before(c)).map(|(t, _)| t / direct).collect();
+    let mean = light.iter().sum::<f32>() / light.len() as f32;
+    let rms = (light.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / light.len() as f32).sqrt();
+    eprintln!("{frames} frames: the marble throws {mean:.4} of the direct light before it, its texels {rms:.4} apart ({} texels)", light.len());
+    Some((mean, rms))
+}
+
+#[test]
+fn a_rolling_marbles_reflected_light_is_a_glow_not_dots() {
+    let Some((still, _)) = reflected_before_the_marble(RtBackend::Software, 64) else { return eprintln!("no GPU adapter: skipping") };
+    let (mean, rms) = reflected_before_the_marble(RtBackend::Software, 1).unwrap();
+    assert!((mean / still - 1.0).abs() < 0.25, "as much as a still one throws ({mean} of {still})");
+    assert!(rms < 0.016, "spread evenly ({rms})");
+}
+
+/// The light taken away inside the marble's shadow under a sun `elevation` degrees up, after one
+/// frame of photons (a rolling marble's): its mean, and how far its texels stray from it, both of
+/// the direct light.
+fn low_sun_shadow(backend: RtBackend, elevation: f32) -> Option<(f32, f32)> {
+    let (s, c) = elevation.to_radians().sin_cos();
+    let sun = Some(GVec3::new(0.8 * c, -s, 0.6 * c));
+    let tile = run(backend, sun, 1.5, None, 1, 0.0)?;
+    let at = shadow_centre(sun, 0.0);
+    // the shadow's ellipse: the marble's radius across, radius / sin(elevation) along; within 0.8
+    // of it, clear of its edge
+    let inside = |c: &[f32; 2]| {
+        let (x, z) = (c[0] - at[0], c[1] - at[1]);
+        ((0.8 * x + 0.6 * z) * s).hypot(0.6 * x - 0.8 * z) < 0.8 * RADIUS
+    };
+    let direct = direct_under_lamp(sun);
+    let taken: Vec<f32> = tile.taken.iter().zip(&tile.centres).filter(|(_, c)| inside(c)).map(|(t, _)| -t / direct).collect();
+    let mean = taken.iter().sum::<f32>() / taken.len() as f32;
+    let rms = (taken.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / taken.len() as f32).sqrt();
+    eprintln!("a sun {elevation} degrees up, one frame: the shadow takes {mean:.3} of the direct light, its texels {rms:.3} apart ({} texels of {:.1} mm)", taken.len(), tile.texel * 1e3);
+    Some((mean, rms))
+}
+
+#[test]
+fn a_rolling_marbles_shadow_is_smooth_under_a_low_sun() {
+    for elevation in [60.0, 30.0, 17.0, 10.0] {
+        let Some((mean, rms)) = low_sun_shadow(RtBackend::Software, elevation) else { return eprintln!("no GPU adapter: skipping") };
+        assert!((mean - 1.0).abs() < 0.02, "the shadow takes the direct light whole ({mean} at {elevation} degrees)");
+        assert!(rms < 0.06, "and evenly ({rms} at {elevation} degrees)");
+    }
 }
