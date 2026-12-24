@@ -92,6 +92,8 @@ struct ParamsGpu {
     phi_normal: f32,
     intensity: f32,
     max_history: f32,
+    mirror: f32,
+    _pad: [f32; 3],
 }
 
 /// The WGSL `RtShadowLight`.
@@ -226,6 +228,12 @@ pub struct RtShadowsEffect {
     pub iterations: u32,
     /// Scale of the direct light (1 is physical).
     pub intensity: f32,
+    /// Reflective surfaces rougher than this take the lights' highlights here, behind the traced
+    /// shadows and in a metal's own colour (`kansei_gbuffer_out_rt_lit_metal`); smoother ones, and
+    /// all of them at 0 (the default), leave their highlights to the material and the reflections'
+    /// rays. A material whose surfaces are over it leaves its own lights' highlights out
+    /// (`RtLocalLightsEffect::mirror_roughness` is the small lamps' same).
+    pub mirror_roughness: f32,
     grid: RtGridHandle,
     lights: Vec<LightGpu>,
     rects: Vec<(usize, [f32; 2])>,
@@ -256,6 +264,7 @@ impl RtShadowsEffect {
             phi_normal: 32.0,
             iterations: 2,
             intensity: 1.0,
+            mirror_roughness: 0.0,
             grid,
             lights: Vec::new(),
             rects: Vec::new(),
@@ -458,6 +467,8 @@ impl PostProcessingEffect for RtShadowsEffect {
             phi_normal: self.phi_normal.max(0.0),
             intensity: self.intensity.max(0.0),
             max_history: self.max_history.max(1.0),
+            mirror: self.mirror_roughness.max(0.0),
+            _pad: [0.0; 3],
         };
         let gpu = self.gpu.as_mut().unwrap();
         for (k, buffer) in gpu.params.iter().enumerate() {

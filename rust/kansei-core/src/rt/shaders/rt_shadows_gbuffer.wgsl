@@ -14,3 +14,10 @@ fn kansei_gbuffer_out_rt_lit(color: vec3f, emissive: vec3f, N: vec3f, albedo: ve
     out.emissive.a = 0.05 + 0.4 * clamp(roughness, 0.0, 1.0);
     return out;
 }
+
+// The same for a reflective metal (`kansei_gbuffer_out_metal`): its base colour, its share of metal.
+fn kansei_gbuffer_out_rt_lit_metal(color: vec3f, emissive: vec3f, N: vec3f, base: vec3f, metallic: f32, roughness: f32) -> KanseiGBufferOut {
+    var out = kansei_gbuffer_out_metal(color, emissive, N, base, metallic, roughness);
+    out.emissive.a = 0.05 + 0.4 * clamp(roughness, 0.0, 1.0);
+    return out;
+}

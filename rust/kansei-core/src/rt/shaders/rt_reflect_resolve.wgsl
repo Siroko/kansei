@@ -87,13 +87,14 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     textureStore(historyOut, px, vec4f(result.rgb, select(0.0, 1.0, fresh || history.a > 0.5)));
     let eye = rp.invView[3].xyz;
     let cosT = max(dot(normalize(eye - s.world), s.n), 0.0);
-    var fresnel = s.f0 + (max(1.0 - s.roughness, s.f0) - s.f0) * pow(1.0 - cosT, 5.0);
+    var fresnel = s.f0 + (max(vec3f(1.0 - s.roughness), s.f0) - s.f0) * pow(1.0 - cosT, 5.0);
     // glass (RT_REFLECT_GLASS_SHARED): its exact Fresnel, over the light through it, which the glass
     // pass already weighed by 1 - F
-    var under = 1.0 - fresnel;
+    // (a metal's own colour here is its lamps' highlights: nothing under them to lessen)
+    var under = mix(1.0 - fresnel, vec3f(1.0), s.metallic);
     if (s.glass) {
-        fresnel = rtFresnelDielectric(cosT, 1.0, s.ior);
-        under = 1.0;
+        fresnel = vec3f(rtFresnelDielectric(cosT, 1.0, s.ior));
+        under = vec3f(1.0);
     }
     let reflection = result.rgb * rp.intensity;
     switch (rp.view) {

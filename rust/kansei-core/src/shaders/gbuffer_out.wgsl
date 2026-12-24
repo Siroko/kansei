@@ -2,7 +2,7 @@
 // (`MaterialOptions::mrt_output_count = Some(4)`): the shaded colour, the emitted part of it, the
 // world normal and the albedo, which screen-space and voxel GI read. Prepend
 // `materials::GBUFFER_OUT_WGSL` and return `kansei_gbuffer_out(..)` from the fragment shader
-// (`kansei_gbuffer_out_specular(..)` for one that reflects, `kansei_gbuffer_out_glass(..)` for
+// (`kansei_gbuffer_out_specular(..)` for one that reflects, `kansei_gbuffer_out_metal(..)` a metal, `kansei_gbuffer_out_glass(..)` for
 // glass; `kansei_gbuffer_with_specular(..)` round the first for a specular factor under 1).
 
 struct KanseiGBufferOut {
@@ -31,6 +31,18 @@ fn kansei_gbuffer_out(color: vec3f, emissive: vec3f, N: vec3f, albedo: vec3f) ->
 fn kansei_gbuffer_out_specular(color: vec3f, emissive: vec3f, N: vec3f, albedo: vec3f, f0: f32, roughness: f32) -> KanseiGBufferOut {
     var out = kansei_gbuffer_out(color, emissive, N, albedo);
     out.normal.w = select(1.0 - clamp(f0, 0.0, 1.0), 2.0, f0 <= 0.0);
+    out.albedo.a = 1.0 - 0.5 * clamp(roughness, 0.0, 1.0);
+    return out;
+}
+
+// `kansei_gbuffer_out_specular` for a metal, whose reflections have its colour: `base` (a metal's
+// reflectance at normal incidence, the glTF base colour) goes in the albedo target, and the share
+// `metallic` of it (0, not at all, is a surface for `kansei_gbuffer_out_specular`) below zero in the
+// normal's alpha. Its F0 is mix(0.04, base, metallic) and its diffuse albedo base x (1 - metallic),
+// which the passes that add diffuse light from the GBuffer take from the two.
+fn kansei_gbuffer_out_metal(color: vec3f, emissive: vec3f, N: vec3f, base: vec3f, metallic: f32, roughness: f32) -> KanseiGBufferOut {
+    var out = kansei_gbuffer_out(color, emissive, N, base);
+    out.normal.w = -clamp(metallic, 1e-3, 1.0);
     out.albedo.a = 1.0 - 0.5 * clamp(roughness, 0.0, 1.0);
     return out;
 }

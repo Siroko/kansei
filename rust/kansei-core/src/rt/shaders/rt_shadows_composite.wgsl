@@ -1,8 +1,8 @@
 // rt::RtShadowsEffect, composite: at each pixel the effect lights, every light's BRDF times its
 // illuminance times its visibility (upsampled from the trace resolution with depth and normal
 // weights), added to the lit colour. The diffuse is Lambert on the GBuffer's albedo; the specular
-// (GGX) only on surfaces no ray-traced reflection covers (theirs is traced), toward the point of
-// the emitter closest to the reflected ray.
+// (GGX) only on surfaces no ray-traced reflection covers (theirs is traced), or rough ones it does
+// (`mirror`), toward the point of the emitter closest to the reflected ray.
 
 @group(0) @binding(2) var depthTex : texture_depth_2d;
 @group(0) @binding(3) var normalTex : texture_2d<f32>;
@@ -51,7 +51,7 @@ fn shUpsample(px: vec2u, z: f32, n: vec3f) -> array<f32, 8> {
     return array<f32, 8>(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
 }
 
-fn shGgx(n: vec3f, v: vec3f, l: vec3f, roughness: f32, f0: f32, f90: f32) -> f32 {
+fn shGgx(n: vec3f, v: vec3f, l: vec3f, roughness: f32, f0: vec3f, f90: f32) -> vec3f {
     let h = normalize(v + l);
     let nl = max(dot(n, l), 0.0);
     let nv = max(dot(n, v), 1e-4);
@@ -62,8 +62,8 @@ fn shGgx(n: vec3f, v: vec3f, l: vec3f, roughness: f32, f0: f32, f90: f32) -> f32
     let dd = nh * nh * (a2 - 1.0) + 1.0;
     let d = a2 / (RT_SHADOW_PI * dd * dd);
     let vis = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
-    let fr = f0 + (f90 - f0) * pow(1.0 - vh, 5.0);
-    return d * vis * fr * nl;
+    let fr = f0 + (vec3f(f90) - f0) * pow(1.0 - vh, 5.0);
+    return fr * (d * vis * nl);
 }
 
 // The emitter's point closest to the reflected ray (Karis 2013's representative point), for the
@@ -111,11 +111,19 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let v = normalize(eye - p);
     let roughness = shRoughness(ea);
     // reflective surfaces (their F0 in the normal's alpha) take their specular from the traced
-    // reflections
+    // reflections, but for the lights' highlights on those rougher than sp.mirror
     let reflective = rawN.w < 0.999;
+    var gloss = 1.0;
+    if (reflective) {
+        gloss = select(0.0, smoothstep(sp.mirror, sp.mirror * 1.5, roughness), sp.mirror > 0.0);
+    }
     // the others' specular factor, 2 - specular (GBUFFER_OUT_WGSL's kansei_gbuffer_with_specular):
     // a dielectric's Fresnel, F0 0.04 and 1 at grazing angles, scaled by it
     let specular = clamp(2.0 - rawN.w, 0.0, 1.0);
+    // (a metal, the alpha under 0: its share of metal, its colour in the albedo)
+    let metallic = saturate(-rawN.w);
+    let f0 = select(vec3f(select(0.04 * specular, 1.0 - rawN.w, reflective)), mix(vec3f(0.04), albedo.rgb, metallic), rawN.w < 0.0);
+    let f90 = select(specular, 1.0, reflective);
     let z = -shViewPos(uv, depth).z;
     let vis = shUpsample(px, z, n);
     let r = reflect(-v, n);
@@ -126,13 +134,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let inc = shIncoming(light, p);
         let nl = dot(n, inc.toLight);
         if (nl <= 0.0 || vis[k] <= 0.0) { continue; }
-        var brdf = albedo.rgb / RT_SHADOW_PI * nl;
-        if (!reflective) {
+        // (a metal's, kansei_gbuffer_out_metal, less its share of metal)
+        var brdf = albedo.rgb * (1.0 - metallic) / RT_SHADOW_PI * nl;
+        if (gloss > 0.0) {
             var l = inc.toLight;
             if (light.kind == 1u) {
                 l = normalize(shRepresentative(light, p, r));
             }
-            brdf += vec3f(shGgx(n, v, l, roughness, 0.04 * specular, specular));
+            brdf += gloss * shGgx(n, v, l, roughness, f0, f90);
         }
         direct += brdf * inc.illuminance * vis[k];
     }

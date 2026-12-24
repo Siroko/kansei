@@ -190,17 +190,50 @@ fn glassPixel(px: vec2u, inside: bool) -> GlassPixel {
     return gp;
 }
 
+// The glass a clear pixel shows at the k-th of `samples` points spread over it (the first its
+// middle, gp): where the eye's ray through that point meets the glass's triangles near gp, or gp
+// itself where it misses them (the glass's outline).
+fn glassWithin(px: vec2u, gp: GlassPixel, k: u32, samples: u32, flags: u32) -> GlassPixel {
+    // (the others on a ring a third of a pixel out, turned from pixel to pixel)
+    let a = 6.2831853 * (f32(k) / f32(max(samples - 1u, 1u)) + rtHash(px, rp.frame).x);
+    let uv = (vec2f(px) + 0.5 + 0.36 * vec2f(cos(a), sin(a))) / rp.fullSize;
+    let eye = rp.invView[3].xyz;
+    let v = normalize(rtWorldPos(uv, 0.5) - eye);
+    let near = max(distance(eye, gp.p) - 2.0 * kansei_rt_grid.cell, 0.0);
+    let o = eye + v * near;
+    var at = gp;
+    if ((rp.flags & RT_REFLECT_GRID) == 0u || !kansei_rt_contains(o)) {
+        return at;
+    }
+    let hit = kansei_rt_trace(o, v, 0.0, 4.0 * kansei_rt_grid.cell, flags | KANSEI_RT_GLASS_HITS);
+    if (!hit.found || !rtIsGlass(hit.triangle)) {
+        return at;
+    }
+    let n = kansei_rt_shading_normal(hit.triangle, hit.bary, hit.normal);
+    if (dot(n, v) > -1e-3) {
+        return at;
+    }
+    at.p = o + v * hit.t;
+    at.v = v;
+    at.n = n;
+    return at;
+}
+
 // The light a glass pixel shows (rgb) and the cells and triangles its rays visited (a).
 fn traceGlass(px: vec2u, gp: GlassPixel) -> vec4f {
     var flags = KANSEI_RT_SOLID;
     if ((rp.flags & RT_REFLECT_ALPHA) != 0u) {
         flags = 0u;
     }
-    let samples = select(1u, max(rp.glassSamples, 1u), gp.g.lobe > 0.0);
+    let samples = select(max(rp.glassClearSamples, 1u), max(rp.glassSamples, 1u), gp.g.lobe > 0.0);
     var sum = vec3f(0.0);
     var cost = 0u;
     for (var k = 0u; k < samples; k++) {
-        let path = glassPath(gp.g, gp.p, gp.v, gp.n, px, k, samples, flags);
+        var at = gp;
+        if (k > 0u && gp.g.lobe <= 0.0) {
+            at = glassWithin(px, gp, k, samples, flags);
+        }
+        let path = glassPath(gp.g, at.p, at.v, at.n, px, k, samples, flags);
         sum += path.radiance;
         cost += path.cost;
     }

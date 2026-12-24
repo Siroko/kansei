@@ -20,12 +20,12 @@ struct RtReflectParams {
     skyScale     : f32,
     blend        : f32,       // weight of the new frame in the history
     heatScale    : f32,
-    _pad         : u32,
+    glassClearSamples : u32,  // paths a clear glass pixel a frame, spread over the pixel
     viewProj     : mat4x4f,   // world -> this frame's clip space (the hits looked up on screen)
     glassInterfaces : u32,    // the most surfaces a ray through the glass crosses or reflects off
     glassSamples : u32,       // paths a frosted glass pixel a frame (averaged, then over frames)
     indirectScale : f32,      // scale of the voxels' irradiance at the hits the camera doesn't see
-    _pad3        : u32,
+    lampRoughness : f32,      // surfaces rougher than this leave the lamps' glow out (0: none do)
 }
 
 const RT_REFLECT_ALPHA : u32 = 1u;
@@ -93,7 +93,8 @@ fn rtIsGlassAlbedo(a: f32) -> bool {
 struct RtSurfacePixel {
     world     : vec3f,
     n         : vec3f,
-    f0        : f32,
+    f0        : vec3f,
+    metallic  : f32,          // the share of a metal in it, whose light is all reflected
     roughness : f32,
     valid     : bool,
     glass     : bool,
@@ -116,7 +117,7 @@ fn rtSurface(px: vec2u) -> RtSurfacePixel {
         s.glass = true;
         s.ior = 1.0 / clamp(raw.w, 0.05, 1.0);
         let r0 = (s.ior - 1.0) / (s.ior + 1.0);
-        s.f0 = r0 * r0;
+        s.f0 = vec3f(r0 * r0);
         let roughness = clamp((0.45 - a) / 0.4, 0.0, 1.0);
         // (8-bit: a clear glass's alpha reads a hair off 0.45)
         s.roughness = select(roughness, 0.0, roughness < 0.01);
@@ -125,8 +126,14 @@ fn rtSurface(px: vec2u) -> RtSurfacePixel {
         }
         return s;
     }
-    s.f0 = clamp(1.0 - raw.w, 0.0, 1.0);
-    s.valid = s.f0 > 1e-3;
+    if (raw.w < 0.0) {
+        // a metal (kansei_gbuffer_out_metal): its colour in the albedo
+        s.metallic = clamp(-raw.w, 0.0, 1.0);
+        s.f0 = mix(vec3f(0.04), textureLoad(albedoTex, px, 0).rgb, s.metallic);
+    } else {
+        s.f0 = vec3f(clamp(1.0 - raw.w, 0.0, 1.0));
+    }
+    s.valid = max(s.f0.r, max(s.f0.g, s.f0.b)) > 1e-3;
     s.roughness = clamp(2.0 * (1.0 - a), 0.0, 1.0);
     return s;
 }

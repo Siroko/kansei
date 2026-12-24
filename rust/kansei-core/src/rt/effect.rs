@@ -134,6 +134,8 @@ fn kansei_rt_hit_caustics(p: vec3f, n: vec3f) -> vec3f {
     return kansei_rt_caustics_lookup(kansei_rt_caustics_map, kansei_rt_alpha_sampler, kansei_rt_caustics, p, n);
 }
 ";
+/// The small lamps at the hits (`set_lamps`, group 1 binding 9).
+const LAMPS_BINDING_WGSL: &str = "@group(1) @binding(9) var<uniform> kansei_rt_lamps : KanseiRtLamps;\n";
 /// A hit on a self-lit surface (`RtSurface::with_self_lit`) the camera sees only through the
 /// refractive pass (water): rt_reflect_hit.wgsl's `kansei_rt_hit_background`, the GBuffer's
 /// background image (group 0 bindings 18 and 19, its colour and depth) where it shows the point:
@@ -206,13 +208,14 @@ fn traced_wgsl(clipmap: bool, backend: RtBackend, covered: &str, main: &str, gla
         format!("{}{VOLUME_SOURCE_ISO_WGSL}", crate::gi::VOXEL_CONES_WGSL)
     };
     super::hoist_wgsl_enables(&format!(
-        "{}\n{}\n{}\n{COMMON_WGSL}\n{}\n{}\n{ALPHA_BINDINGS_WGSL}{ALBEDO_BINDINGS_WGSL}{}\n{CAUSTICS_WGSL}{}{covered}\n{source}\n{}\n{}\n{main}",
+        "{}\n{}\n{}\n{COMMON_WGSL}\n{}\n{}\n{ALPHA_BINDINGS_WGSL}{ALBEDO_BINDINGS_WGSL}{}\n{CAUSTICS_WGSL}{}{LAMPS_BINDING_WGSL}{}{covered}\n{source}\n{}\n{}\n{main}",
         crate::atmosphere::SKY_LIGHTING_WGSL,
         crate::atmosphere::SKY_ENVIRONMENT_WGSL,
         include_str!("../shaders/spot_light_types.wgsl"),
         backend.wgsl(),
         backend.bindings_wgsl(1, 0),
         super::RT_CAUSTICS_LOOKUP_WGSL,
+        super::lamps::RT_LAMPS_WGSL,
         if glass && !clipmap { BACKGROUND_WGSL } else { NO_BACKGROUND_WGSL },
         include_str!("shaders/rt_reflect_sky.wgsl"),
         include_str!("shaders/rt_reflect_hit.wgsl"),
@@ -266,6 +269,7 @@ fn layout_entries(clipmap: bool, backend: RtBackend, glass: bool) -> [Vec<wgpu::
         entry(6, texture(true, wgpu::TextureViewDimension::D2Array)),
         entry(7, texture(true, wgpu::TextureViewDimension::D2Array)),
         entry(8, uniform),
+        entry(9, uniform),
     ]);
     [entries, grid_entries]
 }
@@ -353,8 +357,13 @@ pub struct RtGlass {
     /// The most surfaces a ray through the glass crosses or reflects off inside.
     pub interfaces: u32,
     /// Paths a frosted (rough) glass pixel traces a frame, averaged with the pixel's history
-    /// (reprojected by the surface); clear glass traces one.
+    /// (reprojected by the surface); clear glass traces `clear_samples`.
     pub samples: u32,
+    /// Paths a clear glass pixel traces a frame, spread over the pixel (1, the default: its middle
+    /// alone). What a thick glass bends is often finer than a pixel (threads in a paperweight, a
+    /// page behind a tumbler) and temporal antialiasing can't gather it where the glass moves or turns;
+    /// 3 or 4 smooth it, each at the cost of the first.
+    pub clear_samples: u32,
     /// The glass's reflection traced by the reflections' trace, at its resolution and accumulated
     /// over frames, not by the glass pass at every pixel each frame (whose paths then carry only
     /// the light through the glass): about a quarter of the rays where glass fills much of the
@@ -368,7 +377,7 @@ pub struct RtGlass {
 
 impl Default for RtGlass {
     fn default() -> Self {
-        Self { interfaces: 8, samples: 4, reflections_in_trace: false, checkerboard: false }
+        Self { interfaces: 8, samples: 4, clear_samples: 1, reflections_in_trace: false, checkerboard: false }
     }
 }
 
@@ -408,12 +417,12 @@ pub(crate) struct RtReflectParamsGpu {
     sky_scale: f32,
     blend: f32,
     heat_scale: f32,
-    _pad: u32,
+    glass_clear_samples: u32,
     view_proj: [f32; 16],
     glass_interfaces: u32,
     glass_samples: u32,
     indirect_scale: f32,
-    _pad2: u32,
+    lamp_roughness: f32,
 }
 
 enum Source {
@@ -452,6 +461,7 @@ struct Gpu {
     white_array: wgpu::TextureView,
     /// no caustics: a texel of nothing and a uniform that says so
     no_caustics: (wgpu::TextureView, wgpu::Buffer),
+    no_lamps: wgpu::Buffer,
     alpha_sampler: wgpu::Sampler,
     linear: wgpu::Sampler,
     stats: wgpu::Buffer,
@@ -510,6 +520,11 @@ pub struct RtReflectionsEffect {
     /// another estimate (`RtDiffuseGiEffect`'s rays), the factor that brings the hits to it, so
     /// the hits the camera doesn't see match the ones it does.
     pub hit_indirect_scale: f32,
+    /// Leave the glow of the lamps (`RtSurface::with_lamp`) out of the reflections of surfaces
+    /// rougher than this, fading to none at one and a half times it (0, the default: never), where
+    /// `RtLocalLightsEffect` gives their highlights (its `mirror_roughness`): a ray that finds a
+    /// small lamp by chance is a speck of light.
+    pub lamp_roughness: f32,
     /// Glass drawn before the reflections (`set_glass`).
     glass: Option<RtGlass>,
     /// The spot lights the hits the camera doesn't see are lit by (`set_spot_lights`).
@@ -529,6 +544,8 @@ pub struct RtReflectionsEffect {
     albedo_texture: Option<wgpu::TextureView>,
     /// RtCausticsEffect's map and its uniform (`set_caustics`)
     caustics: Option<(wgpu::TextureView, wgpu::Buffer)>,
+    /// RtLamps' uniform (`set_lamps`)
+    lamps: Option<wgpu::Buffer>,
     frame: u32,
     prev_view_proj: Option<glam::Mat4>,
     last_camera_frame: Option<u32>,
@@ -576,6 +593,7 @@ impl RtReflectionsEffect {
             screen_hits: false,
             hit_indirect: true,
             hit_indirect_scale: 1.0,
+            lamp_roughness: 0.0,
             glass: None,
             spot_lights: None,
             lights: (0, Vec::new()),
@@ -590,6 +608,7 @@ impl RtReflectionsEffect {
             alpha_texture: None,
             albedo_texture: None,
             caustics: None,
+            lamps: None,
             frame: 0,
             prev_view_proj: None,
             last_camera_frame: None,
@@ -613,6 +632,18 @@ impl RtReflectionsEffect {
     /// albedo alone.
     pub fn set_albedo_texture(&mut self, view: Option<&wgpu::TextureView>) {
         self.albedo_texture = view.cloned();
+    }
+
+    /// Light the hits by the small lamps of `RtLamps::buffer` too (`RtLocalLightsEffect`'s, which are
+    /// in no other list): all of them that reach it, the two strongest with their shadow rays. None:
+    /// no lamps.
+    pub fn set_lamps(&mut self, lamps: Option<&wgpu::Buffer>) {
+        if self.lamps.as_ref() != lamps {
+            self.lamps = lamps.cloned();
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.grid_group = None;
+            }
+        }
     }
 
     /// Light the hits the camera doesn't see (with `set_spot_lights`) by `RtCausticsEffect::map`
@@ -837,6 +868,7 @@ impl RtReflectionsEffect {
             white,
             white_array,
             no_caustics,
+            no_lamps: super::lamps::no_lamps(device),
             alpha_sampler: sampler("RtReflections/Alpha", wgpu::AddressMode::Repeat),
             linear: sampler("RtReflections/Linear", wgpu::AddressMode::ClampToEdge),
             stats: buffer("RtReflections/Stats", 32, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC),
@@ -952,12 +984,12 @@ impl PostProcessingEffect for RtReflectionsEffect {
             sky_scale: self.sky_scale.max(0.0),
             blend: self.temporal_blend.clamp(0.01, 1.0),
             heat_scale: self.heat_scale,
-            _pad: 0,
+            glass_clear_samples: self.glass.map_or(1, |g| g.clear_samples.clamp(1, 8)),
             view_proj: view_proj.to_cols_array(),
             glass_interfaces: self.glass.map_or(0, |g| g.interfaces.max(1)),
             glass_samples: self.glass.map_or(1, |g| g.samples.max(1)),
             indirect_scale: self.hit_indirect_scale.max(0.0),
-            _pad2: 0,
+            lamp_roughness: self.lamp_roughness.max(0.0),
         };
         queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&params));
         let current = (self.frame % 2) as usize;
@@ -1034,6 +1066,7 @@ impl PostProcessingEffect for RtReflectionsEffect {
                     wgpu::BindGroupEntry { binding: 6, resource: tex(albedo) },
                     wgpu::BindGroupEntry { binding: 7, resource: tex(caustics) },
                     wgpu::BindGroupEntry { binding: 8, resource: buf(caustics_uniform) },
+                    wgpu::BindGroupEntry { binding: 9, resource: buf(self.lamps.as_ref().unwrap_or(&gpu.no_lamps)) },
                 ],
             });
             gpu.grid_group = Some((generation, textures, group));
