@@ -61,6 +61,16 @@ pub struct FramePacerOptions {
     pub max_fps: Option<f64>,
     /// The most refreshes per frame.
     pub max_divisor: u32,
+    /// The slowest cadence to slow down to, frames per second: 60 lets a 120 Hz display go to every
+    /// other refresh and leaves a 60 Hz one at every refresh, uneven rather than at 30. `None`:
+    /// `max_divisor` alone. (`max_fps` wins where the two disagree.)
+    pub min_fps: Option<f64>,
+    /// Whether to time the frames on the GPU (`FrameTimer`). Without, the missed refreshes alone
+    /// decide, and faster cadences are only tried blind. For the GPUs whose stamps don't hold a
+    /// frame's work between them: an Apple GPU runs the timer's passes, which share nothing with
+    /// the frame's, beside its draws (12.5 ms frames read as 1.4), and frames that seem to fit are
+    /// never slowed down.
+    pub gpu_time: bool,
     /// A refresh is missed when it comes this many refresh intervals after the one before.
     pub late_factor: f64,
     /// The share of the refreshes that may be missed over each of two `window_ms` running.
@@ -93,7 +103,7 @@ pub struct FramePacerOptions {
 
 impl Default for FramePacerOptions {
     fn default() -> Self {
-        Self { max_fps: None, max_divisor: 4, late_factor: 1.5, late_share: 0.05, late_share_at_once: 0.2, window_ms: 1000.0, settle_ms: 8000.0, max_backoff_ms: 120000.0, probation_ms: 10000.0, spill_floor_fps: 40.0, warmup_ms: 1000.0, fit_share: 0.9 }
+        Self { max_fps: None, max_divisor: 4, min_fps: None, gpu_time: true, late_factor: 1.5, late_share: 0.05, late_share_at_once: 0.2, window_ms: 1000.0, settle_ms: 8000.0, max_backoff_ms: 120000.0, probation_ms: 10000.0, spill_floor_fps: 40.0, warmup_ms: 1000.0, fit_share: 0.9 }
     }
 }
 
@@ -289,6 +299,12 @@ impl Cadence {
         floor.min(self.options.max_divisor.max(1))
     }
 
+    /// The most refreshes per frame `max_divisor` and `min_fps` allow (`min_divisor` at least).
+    fn max_divisor(&self) -> u32 {
+        let most = self.options.min_fps.filter(|_| self.refresh_ms.is_finite()).map_or(u32::MAX, |fps| ((1000.0 / fps / self.refresh_ms) + 0.25).floor() as u32);
+        most.min(self.options.max_divisor).max(self.min_divisor())
+    }
+
     /// A refresh at `now_ms`: whether to render on it.
     pub(crate) fn on_refresh(&mut self, now_ms: f64) -> bool {
         let first = *self.first_refresh.get_or_insert(now_ms);
@@ -417,7 +433,7 @@ impl Cadence {
                 // a held cadence: come back to it as soon as frames fit it
                 None => self.home = Some(k),
             }
-            if k < o.max_divisor.max(floor) {
+            if k < self.max_divisor() {
                 self.set_divisor(k + 1, now_ms, reason);
             }
             return;
@@ -430,7 +446,7 @@ impl Cadence {
                 self.backoff_ms[k as usize] = o.settle_ms;
                 self.failed_base[k as usize] = f64::INFINITY;
                 self.home = None;
-            } else if k < o.max_divisor.max(floor) {
+            } else if k < self.max_divisor() {
                 self.trying = None;
                 self.failed(k, t);
                 self.set_divisor(k + 1, now_ms, "try failed");
@@ -523,17 +539,18 @@ fn percentile(values: &VecDeque<f64>, p: f64) -> f64 {
 /// Renders on a steady share of the display's refreshes (see the module).
 pub struct FramePacer {
     cadence: Cadence,
-    timer: FrameTimer,
+    /// (`FramePacerOptions::gpu_time`)
+    timer: Option<FrameTimer>,
 }
 
 impl FramePacer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, options: FramePacerOptions) -> Self {
-        Self { cadence: Cadence::new(options), timer: FrameTimer::new(device, queue) }
+        Self { cadence: Cadence::new(options), timer: options.gpu_time.then(|| FrameTimer::new(device, queue)) }
     }
 
     /// At each display refresh (`requestAnimationFrame`'s timestamp, ms): whether to render on it.
     pub fn on_refresh(&mut self, now_ms: f64) -> bool {
-        for ms in self.timer.take() {
+        for ms in self.timer.iter().flat_map(FrameTimer::take) {
             self.cadence.on_gpu_time(ms);
         }
         self.cadence.on_refresh(now_ms)
@@ -541,12 +558,16 @@ impl FramePacer {
 
     /// Before a rendered frame's first submit.
     pub fn begin_frame(&mut self) {
-        self.timer.begin();
+        if let Some(timer) = &mut self.timer {
+            timer.begin();
+        }
     }
 
     /// After a rendered frame's last submit.
     pub fn end_frame(&mut self) {
-        self.timer.end();
+        if let Some(timer) = &mut self.timer {
+            timer.end();
+        }
     }
 
     /// Refreshes per rendered frame.
@@ -559,9 +580,9 @@ impl FramePacer {
         self.cadence.refresh_ms()
     }
 
-    /// The last measured frame's GPU time, ms (NaN until one arrives).
+    /// The last measured frame's GPU time, ms (NaN until one arrives, and without `gpu_time`).
     pub fn gpu_ms(&self) -> f64 {
-        self.timer.last_ms()
+        self.timer.as_ref().map_or(f64::NAN, FrameTimer::last_ms)
     }
 
     /// What it saw and did since the last report: log it every few seconds on a display where
@@ -903,6 +924,56 @@ mod tests {
             i.set(k + 1);
             base * (1.0 + spread * noise(k))
         }
+    }
+
+    /// `run_capped` as a browser runs it, the pacer told `told` of each frame's GPU time.
+    fn told(options: FramePacerOptions, refresh: f64, gpu: impl Fn(f64) -> f64, told: impl Fn(f64) -> f64) -> (u32, Vec<(f64, u32)>) {
+        let mut cadence = Cadence::new(options);
+        let (mut free, mut last, mut changes, mut t) = (0.0f64, cadence.divisor(), Vec::new(), 0.0f64);
+        let mut in_flight = std::collections::VecDeque::<f64>::new();
+        while t < 40000.0 {
+            while in_flight.front().is_some_and(|&done| done <= t) {
+                in_flight.pop_front();
+            }
+            if in_flight.len() >= 2 {
+                t = (in_flight[0] / refresh).ceil() * refresh;
+                continue;
+            }
+            if cadence.on_refresh(t) {
+                let ms = gpu(t);
+                free = free.max(t) + ms;
+                in_flight.push_back(free);
+                let said = told(ms);
+                if said > 0.0 {
+                    cadence.on_gpu_time(said);
+                }
+            }
+            if cadence.divisor() != last {
+                last = cadence.divisor();
+                changes.push((t, last));
+            }
+            t += refresh;
+        }
+        (cadence.held(), changes)
+    }
+
+    #[test]
+    fn missed_refreshes_alone_slow_it_down_where_the_gpu_is_not_timed() {
+        let (r60, r120) = (1000.0 / 60.0, 1000.0 / 120.0);
+        let options = FramePacerOptions { gpu_time: false, min_fps: Some(60.0), ..Default::default() };
+        let gpu = |ms: f64| move |t: f64| if t < 500.0 { 2.0 } else { ms };
+        // stamps that read a tenth of the frame: it seems to fit, and stays uneven
+        assert_eq!(told(FramePacerOptions::default(), r120, gpu(12.5), |ms| ms * 0.1).0, 1);
+        // told nothing: 12.5 ms frames at 120 Hz are missed refreshes, and go to every other one
+        let (held, changes) = told(options, r120, gpu(12.5), |_| 0.0);
+        assert_eq!(held, 2, "{changes:?}");
+        assert!(changes.iter().any(|&(t, k)| k == 2 && t < 4000.0), "{changes:?}");
+        // frames that keep up stay at every refresh
+        assert_eq!(told(options, r120, gpu(7.5), |_| 0.0), (1, Vec::new()));
+        // never slower than `min_fps`: 20 ms at 120 Hz at every other refresh, at 60 Hz at each
+        assert!(told(options, r120, gpu(20.0), |_| 0.0).1.iter().all(|&(_, k)| k <= 2));
+        assert_eq!(told(options, r60, gpu(20.0), |_| 0.0), (1, Vec::new()));
+        assert_eq!(told(FramePacerOptions { min_fps: None, ..options }, r60, gpu(20.0), |_| 0.0).0, 2);
     }
 
     #[test]
