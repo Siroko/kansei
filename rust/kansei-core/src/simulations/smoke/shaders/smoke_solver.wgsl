@@ -377,8 +377,9 @@ fn forced(axis: u32, was: f32, q: vec3i, p: vec3f) -> f32 {
     return mouseDrag(axis, sourceVelocity(axis, v, p), p);
 }
 
-// (An axis at a time, not in a loop over them: NVIDIA's Vulkan driver 617.42 made that loop one
-// that never ends as soon as the mouse was active, and the device was lost.)
+// (An axis at a time, not in a loop over them: with NVIDIA's Vulkan driver 617.42 on an RTX 5090
+// that loop, though bounded, never came back in most runs that stirred the gas, and the device was
+// lost.)
 @compute @workgroup_size(4, 4, 4)
 fn forces(@builtin(global_invocation_id) gid : vec3u) {
     if (!inGrid(gid)) { return; }
