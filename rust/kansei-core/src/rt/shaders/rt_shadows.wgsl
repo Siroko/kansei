@@ -36,8 +36,8 @@ struct RtShadowParams {
     maxHistory   : f32,
     mirror       : f32,       // reflective surfaces rougher than this take their highlights here (0: none)
     movingRays   : u32,       // rays a light where the history is short (1: one everywhere)
+    settledFrames : u32,      // a texel whose light has settled traces one frame in this many (1: every frame)
     _pad1        : f32,
-    _pad2        : f32,
 }
 
 struct RtShadowLight {
@@ -148,8 +148,12 @@ fn shRoughness(emissiveAlpha: f32) -> f32 {
     return clamp((emissiveAlpha - 0.05) / 0.4, 0.0, 1.0);
 }
 
-// The guide's last number: the frames of the history (under 64) and, with several rays (`movingRays`),
-// how mixed the rays round the texel were (0 to 1, in 1023 steps).
+// a history shorter than this many frames is short
+const RT_SHADOW_SHORT : f32 = 8.0;
+
+// The guide's last number: the frames of the history (under 64) and, with several rays (`movingRays`)
+// or fewer (`settledFrames`), how mixed the rays round the texel were (0 to 1, in 1023 steps).
+fn shPacked() -> bool { return sp.movingRays > 1u || sp.settledFrames > 1u; }
 fn shPackGuide(frames: f32, mixed: f32) -> f32 { return min(frames, 63.0) + 64.0 * round(saturate(mixed) * 1023.0); }
 fn shGuideFrames(w: f32) -> f32 { return w - 64.0 * floor(w / 64.0); }
 fn shGuideMixed(w: f32) -> f32 { return floor(w / 64.0) / 1023.0; }

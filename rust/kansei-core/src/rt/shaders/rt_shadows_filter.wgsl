@@ -162,7 +162,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) gro
         }
         let meanA = sumA / n;
         let meanB = select(b, sumB / n, sp.numLights > 4u);
-        if (several) {
+        if (shPacked()) {
             // how mixed the rays round the texel are, of the light mixed the most: 0 where all agree
             // (well inside a shadow, or out of any), whatever its own few rays could be by chance
             let mixA = meanA * (1.0 - meanA);
@@ -189,7 +189,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) gro
     }
     textureStore(outA, t, oa);
     textureStore(outB, t, ob);
-    textureStore(outGuide, t, vec4f(g.xyz, select(frames, shPackGuide(frames, mixed), several)));
+    textureStore(outGuide, t, vec4f(g.xyz, select(frames, shPackGuide(frames, mixed), shPacked())));
 }
 
 // ---- a-trous ----
@@ -216,7 +216,9 @@ fn atrous(@builtin(global_invocation_id) id: vec3u) {
     let g = textureLoad(guideTex, t, 0);
     let ca = textureLoad(inA, t, 0);
     let cb = textureLoad(inB, t, 0);
-    if (g.z <= 0.0) {
+    // (the light settled: nothing to smooth)
+    let settled = sp.settledFrames > 1u && shGuideMixed(g.w) == 0.0 && shGuideFrames(g.w) >= RT_SHADOW_SHORT && all(abs(ca - 0.5) > vec4f(0.495)) && all(abs(cb - 0.5) > vec4f(0.495));
+    if (g.z <= 0.0 || settled) {
         textureStore(filtA, t, ca);
         textureStore(filtB, t, cb);
         return;
