@@ -72,18 +72,19 @@ fn texture(device: &wgpu::Device, (w, h): (u32, u32), format: wgpu::TextureForma
 /// Resolve FRAMES jittered frames rendered at `input` into a W x H output, as the renderer does
 /// (8 jitter phases per output pixel); the grey level of each output pixel.
 fn resolve(device: &wgpu::Device, queue: &wgpu::Queue, scene: fn(f32, f32) -> f32, input: (u32, u32)) -> Vec<f32> {
-    resolve_ahead(device, queue, scene, input, None)
+    resolve_ahead(device, queue, &|x, y, _| scene(x, y), input, None, 0.0)
 }
 
 /// `resolve` with, given `ahead` = (distance, metres a frame), the scene that far ahead of a camera that
 /// moves forward by as much each frame: a thing going the camera's way, which stays where it is on
-/// the screen and writes so in the velocity target.
-fn resolve_ahead(device: &wgpu::Device, queue: &wgpu::Queue, scene: fn(f32, f32) -> f32, input: (u32, u32), ahead: Option<(f32, f32)>) -> Vec<f32> {
+/// the screen and writes so in the velocity target. The scene is also given the frame, and `changing` is the
+/// effect's option.
+fn resolve_ahead(device: &wgpu::Device, queue: &wgpu::Queue, scene: &dyn Fn(f32, f32, u32) -> f32, input: (u32, u32), ahead: Option<(f32, f32)>, changing: f32) -> Vec<f32> {
     let gbuffer = GBuffer::new(device, input.0, input.1, 1);
     let color = texture(device, input, wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
     let output = texture(device, (W, H), wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC);
     let (color_view, output_view) = (color.create_view(&Default::default()), output.create_view(&Default::default()));
-    let mut effect = TemporalAAEffect::new(TemporalAAOptions::default());
+    let mut effect = TemporalAAEffect::new(TemporalAAOptions { changing, ..Default::default() });
     let mut camera = Camera::new(40.0, 0.1, 100.0, W as f32 / H as f32);
     let scale = input.0 as f32 / W as f32;
     let phases = (8.0 / (scale * scale)).round() as u32;
@@ -116,7 +117,7 @@ fn resolve_ahead(device: &wgpu::Device, queue: &wgpu::Queue, scene: fn(f32, f32)
             for x in 0..input.0 {
                 let sx = (x as f32 + 0.5 - jx) / scale;
                 let sy = (y as f32 + 0.5 + jy) / scale;
-                let v = scene(sx, sy);
+                let v = scene(sx, sy, frame);
                 rgba.extend_from_slice(&[v, v, v, 1.0]);
             }
         }
@@ -217,13 +218,38 @@ fn an_edge_that_goes_with_the_camera_keeps_its_history() {
         return;
     };
     for input in [(86, 43), (W / 2, H / 2)] {
-        let error = |step| edge_error_and_width(&coverage(&resolve_ahead(&device, &queue, edge, input, Some((0.3, step)))));
+        let error = |step| edge_error_and_width(&coverage(&resolve_ahead(&device, &queue, &|x, y, _| edge(x, y), input, Some((0.3, step)), 0.0)));
         // 0.3 m ahead at 0, 0.9 and 1.8 m/s, 60 frames a second
         let ((still, _), (moving, _), (fast, _)) = (error(0.0), error(0.015), error(0.03));
         eprintln!("edge RMS error from {input:?}: {still:.3} px standing, {moving:.3} and {fast:.3} px moving with the camera");
         assert!(still < 0.1, "{still}");
         assert!(moving < 0.1 && fast < 0.1, "a staircase: {moving}, {fast} px");
     }
+}
+
+/// A pattern that turns inside a glass ball moves across it while the ball's own motion says nothing of it: its
+/// edge is about where this frame's samples have it (one a rendered pixel places it to 0.37 px at best),
+/// not where the history had it, and what doesn't change keeps most of its history.
+#[test]
+fn an_edge_that_moves_inside_a_surface_is_told_changing() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no GPU adapter: skipped");
+        return;
+    };
+    let input = (86, 43);
+    let error = |speed: f32, changing| {
+        // (where the still edge is at the last frame)
+        let slides = move |x: f32, y: f32, frame: u32| edge(x, y + speed * (FRAMES - 1 - frame) as f32);
+        edge_error_and_width(&coverage(&resolve_ahead(&device, &queue, &slides, input, Some((0.3, 0.015)), changing)))
+    };
+    for speed in [1.3, 2.3, 4.1] {
+        let ((before, _), (after, width)) = (error(speed, 0.0), error(speed, 1.0));
+        eprintln!("edge sliding {speed} px a frame, from 0.67: {before:.3} px off, told changing {after:.3} px, {width:.3} wide");
+        assert!(after < 0.5 && after < before * 0.4, "{speed} px a frame: {after} px off, {before} not told");
+    }
+    let ((still, narrow), (told, width)) = (error(0.0, 0.0), error(0.0, 1.0));
+    eprintln!("still edge, from 0.67: {still:.3} px off and {narrow:.3} wide, told changing {told:.3} px and {width:.3} wide");
+    assert!(told < 0.25 && width < narrow * 1.5, "{told} px off, {width} wide");
 }
 
 /// Mean darkness per column (the wire's width as the resolve sees it), away from the sides.
