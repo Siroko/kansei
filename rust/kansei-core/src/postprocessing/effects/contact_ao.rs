@@ -31,13 +31,17 @@ pub struct ContactAoOptions {
     pub samples: u32,
     /// How much nearer than a sample a surface must be to occlude it, as a share of `radius`.
     pub bias: f32,
+    /// Find the occlusion at one pixel of each 2 x 2 (false, the default: at every one) and spread it to
+    /// the others on the same surface, by depth and normal: about a third of the cost, the darkening a
+    /// touch softer.
+    pub half_resolution: bool,
 }
 
 impl Default for ContactAoOptions {
     /// The showroom's room, in metres: a reach of 0.6, strength 2.5, falloff 1, 12 samples and a
     /// bias of 1% of the reach.
     fn default() -> Self {
-        Self { radius: 0.6, strength: 2.5, falloff: 1.0, samples: 12, bias: 0.01 }
+        Self { radius: 0.6, strength: 2.5, falloff: 1.0, samples: 12, bias: 0.01, half_resolution: false }
     }
 }
 
@@ -71,8 +75,12 @@ struct ContactAoParams {
 
 struct Gpu {
     params: wgpu::Buffer,
-    pipeline: wgpu::ComputePipeline,
-    bgl: wgpu::BindGroupLayout,
+    /// at every pixel; or at half resolution, then spread
+    full: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
+    trace: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
+    apply: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
+    /// the half resolution's shares, for an image of this size
+    half: Option<((u32, u32), wgpu::TextureView)>,
 }
 
 /// Contact ambient occlusion: a game's darkening in creases and where objects meet, multiplied
@@ -87,7 +95,8 @@ struct Gpu {
 /// look rather than a measure, for scenes lit mostly by direct light whose GI barely shows
 /// contact. Put it after the GI, the reflections and the glass ([`crate::rt::RtReflectionsEffect`],
 /// [`super::ScreenSpaceGlassEffect`]) and before the fog, the distance fade and TAA, which
-/// resolves its noise. It takes one pass ("ContactAO" in the profiler).
+/// resolves its noise. It takes one pass ("ContactAO" in the profiler), at half resolution two
+/// ("ContactAO/Trace" before it).
 pub struct ContactAoEffect {
     pub options: ContactAoOptions,
     /// Debug view: the occlusion alone, `debug_white` where nothing occludes, in place of the
@@ -120,50 +129,27 @@ impl ContactAoEffect {
             ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
             count: None,
         };
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ContactAO/BGL"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: compute,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: compute,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                    count: None,
-                },
-                texture(2),
-                texture(3),
-                texture(4),
-                texture(5),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: compute,
-                    ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: GBuffer::COLOR_FORMAT, view_dimension: wgpu::TextureViewDimension::D2 },
-                    count: None,
-                },
-            ],
-        });
+        let uniform = wgpu::BindGroupLayoutEntry { binding: 0, visibility: compute, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None };
+        let depth = wgpu::BindGroupLayoutEntry { binding: 1, visibility: compute, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
+        let storage = |binding| wgpu::BindGroupLayoutEntry { binding, visibility: compute, ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: GBuffer::COLOR_FORMAT, view_dimension: wgpu::TextureViewDimension::D2 }, count: None };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ContactAO"), source: wgpu::ShaderSource::Wgsl(CONTACT_AO_WGSL.into()) });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ContactAO"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ContactAO"),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = |entry: &str, last: &[wgpu::BindGroupLayoutEntry]| {
+            let entries: Vec<_> = [uniform, depth, texture(2), texture(3), texture(4)].iter().chain(last).copied().collect();
+            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ContactAO/BGL"), entries: &entries });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ContactAO"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("ContactAO"), layout: Some(&layout), module: &module, entry_point: Some(entry), compilation_options: Default::default(), cache: None });
+            (pipeline, bgl)
+        };
+        let full = pipeline("main", &[texture(5), storage(6)]);
+        let trace = pipeline("trace", &[storage(7)]);
+        let apply = pipeline("apply", &[texture(5), storage(6), texture(8)]);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ContactAO/Params"),
             size: std::mem::size_of::<ContactAoParams>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.gpu = Some(Gpu { params, pipeline, bgl });
+        self.gpu = Some(Gpu { params, full, trace, apply, half: None });
     }
 
     /// The parameters the shader gets for the next frame: the options clamped to what it takes.
@@ -214,19 +200,45 @@ impl PostProcessingEffect for ContactAoEffect {
         }
         self.frame = self.frame.wrapping_add(1);
         let params = self.params(camera, width, height);
-        let gpu = self.gpu.as_ref().unwrap();
+        let half = self.options.half_resolution;
+        let gpu = self.gpu.as_mut().unwrap();
         queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&params));
-        let tex = wgpu::BindingResource::TextureView;
-        let resources = [gpu.params.as_entire_binding(), tex(depth), tex(&gbuffer.normal_view), tex(&gbuffer.albedo_view), tex(&gbuffer.emissive_view), tex(input), tex(output)];
-        let entries: Vec<_> = resources.into_iter().enumerate().map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource }).collect();
-        let group = self.bind_groups.get(device, &wgpu::BindGroupDescriptor { label: Some("ContactAO/BindGroup"), layout: &gpu.bgl, entries: &entries });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("ContactAO"),
-            timestamp_writes: crate::profiling::gpu_pass("ContactAO").as_ref().map(crate::profiling::PassStamp::compute),
-        });
-        pass.set_pipeline(&gpu.pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        let half_size = (width.div_ceil(2), height.div_ceil(2));
+        if !half {
+            gpu.half = None;
+        } else if gpu.half.as_ref().is_none_or(|h| h.0 != (width, height)) {
+            let view = device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("ContactAO/Half"),
+                    size: wgpu::Extent3d { width: half_size.0, height: half_size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: GBuffer::COLOR_FORMAT,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default());
+            gpu.half = Some(((width, height), view));
+        }
+        let bind_groups = &mut self.bind_groups;
+        let mut pass = |label: &'static str, (pipeline, bgl): &(wgpu::ComputePipeline, wgpu::BindGroupLayout), last: &[(u32, &wgpu::TextureView)], size: (u32, u32)| {
+            let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: gpu.params.as_entire_binding() }];
+            let shared = [(1, depth), (2, &gbuffer.normal_view), (3, &gbuffer.albedo_view), (4, &gbuffer.emissive_view)];
+            entries.extend(shared.iter().chain(last).map(|&(binding, view)| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) }));
+            let group = bind_groups.get(device, &wgpu::BindGroupDescriptor { label: Some("ContactAO/BindGroup"), layout: bgl, entries: &entries });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: crate::profiling::gpu_pass(label).as_ref().map(crate::profiling::PassStamp::compute) });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(size.0.div_ceil(8), size.1.div_ceil(8), 1);
+        };
+        match &gpu.half {
+            Some((_, shares)) => {
+                pass("ContactAO/Trace", &gpu.trace, &[(7, shares)], half_size);
+                pass("ContactAO", &gpu.apply, &[(5, input), (6, output), (8, shares)], (width, height));
+            }
+            None => pass("ContactAO", &gpu.full, &[(5, input), (6, output)], (width, height)),
+        }
     }
 
     fn resize(&mut self, _width: u32, _height: u32, _gbuffer: &GBuffer) {}
@@ -269,14 +281,14 @@ mod tests {
     #[test]
     fn defaults_scale_and_clamp() {
         let d = ContactAoOptions::default();
-        assert_eq!(d, ContactAoOptions { radius: 0.6, strength: 2.5, falloff: 1.0, samples: 12, bias: 0.01 });
+        assert_eq!(d, ContactAoOptions { radius: 0.6, strength: 2.5, falloff: 1.0, samples: 12, bias: 0.01, half_resolution: false });
         let cm = ContactAoOptions::for_scale(100.0);
         assert!((cm.radius - 60.0).abs() < 1e-4);
         assert_eq!(ContactAoOptions { radius: d.radius, ..cm }, d);
 
         let mut camera = Camera::new(45.0, 0.1, 100.0, 1.0);
         camera.update_projection_matrix();
-        let mut effect = ContactAoEffect::new(ContactAoOptions { radius: 0.06, strength: -1.0, falloff: -2.0, samples: 0, bias: 0.01 });
+        let mut effect = ContactAoEffect::new(ContactAoOptions { radius: 0.06, strength: -1.0, falloff: -2.0, samples: 0, bias: 0.01, ..d });
         let p = effect.params(&camera, 64, 32);
         assert_eq!((p.size, p.strength, p.falloff, p.samples, p.debug), ([64.0, 32.0], 0.0, 0.0, 1, 0));
         assert!((p.bias - 0.0006).abs() < 1e-7);

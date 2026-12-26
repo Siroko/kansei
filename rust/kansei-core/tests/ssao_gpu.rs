@@ -6,7 +6,7 @@
 
 use glam::{Vec2, Vec3, Vec4};
 use kansei_core::cameras::Camera;
-use kansei_core::postprocessing::effects::{SSAOAmbient, SSAOEffect, SSAOOptions};
+use kansei_core::postprocessing::effects::{ContactAoEffect, ContactAoOptions, SSAOAmbient, SSAOEffect, SSAOOptions};
 use kansei_core::postprocessing::{GBuffer, PostProcessingEffect};
 
 const W: u32 = 320;
@@ -68,7 +68,7 @@ struct Frame {
 /// Renders `scene` into a GBuffer (`gbuffer_normals`: its normals written, else rebuilt from
 /// depth by the effect; `emission` added to every surface and written to the emissive target)
 /// and runs `fx` once.
-fn run(device: &wgpu::Device, queue: &wgpu::Queue, camera: &Camera, scene: &dyn Fn(Vec3, Vec3) -> Option<Hit>, gbuffer_normals: bool, emission: f32, fx: &mut SSAOEffect) -> Frame {
+fn run(device: &wgpu::Device, queue: &wgpu::Queue, camera: &Camera, scene: &dyn Fn(Vec3, Vec3) -> Option<Hit>, gbuffer_normals: bool, emission: f32, fx: &mut dyn PostProcessingEffect) -> Frame {
     let gbuffer = GBuffer::new(device, W, H, 1);
     let vp = camera.projection_matrix.to_glam() * camera.view_matrix.to_glam();
     let n = (W * H) as usize;
@@ -281,4 +281,47 @@ fn unlit_ambient_keeps_the_emission() {
     let darkest = frame.hits.iter().zip(&frame.output).filter(|(h, _)| h.is_some()).map(|(_, o)| o[0]).fold(f32::INFINITY, f32::min);
     assert!(darkest >= emission - 2e-3, "darkened below the emission: {darkest}");
     assert!(darkest < DIRECT + ALBEDO * AMBIENT + emission - 0.05, "nothing occluded: {darkest}");
+}
+
+/// The contact occlusion found at half resolution is the full resolution's: over a crease and beside
+/// the wall's edge, whose floor lies far behind it, each block of pixels as dark (the noise of single
+/// pixels averaged), and the floor behind the edge as untouched. One frame of it has no more grain.
+#[test]
+fn contact_ao_at_half_resolution_is_the_full_ones() {
+    let Some((device, queue)) = gpu() else { return eprintln!("no GPU adapter: skipping") };
+    let camera = camera(Vec3::new(0.0, 1.2, 3.0), Vec3::new(0.0, 0.3, 0.0), 0.1);
+    // a wall 0.6 high at z = 0 on a floor that goes on behind it
+    let scene = |eye: Vec3, dir: Vec3| {
+        let floor = (dir.y < 0.0).then(|| Hit { t: -eye.y / dir.y, normal: Vec3::Y });
+        let t = -eye.z / dir.z;
+        let wall = (dir.z < 0.0 && (0.0..0.6).contains(&(eye.y + dir.y * t))).then_some(Hit { t, normal: Vec3::Z });
+        wall.or(floor)
+    };
+    let shown = |half_resolution: bool| {
+        // (its pattern turns every frame: the mean of a few)
+        let mut fx = ContactAoEffect::new(ContactAoOptions { radius: 0.3, samples: 8, half_resolution, ..Default::default() });
+        let frames: Vec<Vec<f32>> = (0..16)
+            .map(|_| {
+                let frame = run(&device, &queue, &camera, &scene, true, 0.0, &mut fx);
+                frame.input.iter().zip(&frame.output).map(|(i, o)| if i[0] > 0.0 { o[0] / i[0] } else { 1.0 }).collect()
+            })
+            .collect();
+        let sum: Vec<f32> = (0..(W * H) as usize).map(|p| frames.iter().map(|f| f[p]).sum::<f32>() / 16.0).collect();
+        // (how far one frame's pixels are from that mean)
+        let grain = frames.iter().flat_map(|f| f.iter().zip(&sum).map(|(a, b)| (a - b).powi(2))).sum::<f32>() / (16 * W * H) as f32;
+        (sum, grain.sqrt())
+    };
+    let ((full, full_grain), (half, half_grain)) = (shown(false), shown(true));
+    let (mut worst, mut darkest) = (0.0f32, 1.0f32);
+    for (x, y) in (0..H / 4).flat_map(|y| (0..W / 4).map(move |x| (x * 4, y * 4))) {
+        let mean = |v: &[f32]| (0..16).map(|k| v[((y + k / 4) * W + x + k % 4) as usize]).sum::<f32>() / 16.0;
+        let (a, b) = (mean(&full), mean(&half));
+        worst = worst.max((a - b).abs());
+        darkest = darkest.min(a);
+    }
+    let off = full.iter().zip(&half).map(|(a, b)| (a - b).abs()).sum::<f32>() / full.len() as f32;
+    eprintln!("half resolution: {off:.4} off on average, {worst:.3} at the most over 4 x 4 pixels; the darkest {darkest:.2}; one frame's grain {half_grain:.4}, the full resolution's {full_grain:.4}");
+    assert!(darkest < 0.6, "the crease is dark ({darkest})");
+    assert!(off < 0.012 && worst < 0.1, "the same darkening ({off}, {worst})");
+    assert!(half_grain < full_grain, "no more grain ({half_grain}, {full_grain})");
 }
