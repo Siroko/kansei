@@ -14,6 +14,13 @@ use super::{FILL_WGSL, MAX_SMOKE_VOLUMES};
 /// offset alignment divides.
 pub(crate) const STEP_SLOT: u64 = 512;
 
+/// Steps recorded and not yet run by the GPU, at most: past them `step` waits for the oldest. A
+/// frame's few steps never come near it; an app that steps without drawing (warming a plume up,
+/// baking, a test) records them many times faster than the GPU runs them, and each waiting step
+/// keeps its commands' memory (4 MB on some drivers), until the device is out of it.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_STEPS_IN_FLIGHT: usize = 32;
+
 /// WGSL `SmokeStep`: one volume's step.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -257,6 +264,9 @@ pub struct SmokeSimulation {
     /// every volume's `SmokeStep` slot, written once a step
     step_buffer: wgpu::Buffer,
     solver: Solver,
+    /// the last steps' submits, oldest first (`MAX_STEPS_IN_FLIGHT`)
+    #[cfg(not(target_arch = "wasm32"))]
+    in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
 }
 
 impl Drop for SmokeSimulation {
@@ -311,6 +321,8 @@ impl SmokeSimulation {
             },
             step_buffer: buffer("Smoke/Steps", STEP_SLOT * MAX_SMOKE_VOLUMES as u64),
             solver: Solver::new(device),
+            #[cfg(not(target_arch = "wasm32"))]
+            in_flight: std::collections::VecDeque::with_capacity(MAX_STEPS_IN_FLIGHT + 1),
         }
     }
 
@@ -370,6 +382,8 @@ impl SmokeSimulation {
 
     /// Advance the gas `dt` seconds with `mouse` pushing it. `dt <= 0` only refreshes what the
     /// fog reads (after editing a volume's box or look).
+    ///
+    /// Stepped faster than the GPU keeps up, it waits for the GPU (not on the web).
     pub fn step(&mut self, dt: f32, mouse: &SmokeMouse) {
         if dt > 0.0 {
             self.time += dt;
@@ -414,7 +428,15 @@ impl SmokeSimulation {
             };
             self.solver.step(&self.device, &mut encoder, &self.step_buffer, grids, VolumeStep { slot: i, pressure_iterations });
         }
-        self.queue.submit(std::iter::once(encoder.finish()));
+        let _submitted = self.queue.submit(std::iter::once(encoder.finish()));
+        // (the browser paces its own queue, and a page can't wait for it)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.in_flight.push_back(_submitted);
+            if self.in_flight.len() > MAX_STEPS_IN_FLIGHT {
+                let _ = self.device.poll(wgpu::PollType::Wait { submission_index: self.in_flight.pop_front(), timeout: None });
+            }
+        }
     }
 
     /// The simulation's clock, seconds.

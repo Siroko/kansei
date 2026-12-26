@@ -274,6 +274,29 @@ fn the_fluid_neither_makes_nor_loses_gas() {
     }
 }
 
+/// Stepped without drawing, far faster than the GPU runs the steps, the simulation waits for it
+/// rather than let the steps' commands fill its memory.
+#[test]
+fn steps_do_not_pile_up_on_the_gpu() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut sim = SmokeSimulation::new(&device, &queue);
+    let mut v = default_plume();
+    v.resolution = 128;
+    sim.add(v);
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut most = 0;
+    for k in 1..=300 {
+        sim.step(1.0 / 60.0, &SmokeMouse::NONE);
+        let count = done.clone();
+        queue.on_submitted_work_done(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        most = most.max(k - done.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    eprintln!("at most {most} steps ahead of the GPU");
+    assert!(most <= 40, "{most} steps ahead of the GPU");
+}
+
 #[test]
 fn the_default_plume_fades_before_the_lid() {
     let Some((device, queue)) = gpu() else { return };
