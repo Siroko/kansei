@@ -84,6 +84,11 @@ const KANSEI_RT_SELF_LIT : u32 = 32u;
 // a coarse copy of a surface the camera draws finely (a fluid's): the glass pass's paths leaving
 // that surface pass through it near where they start (RtSurface::with_approximate)
 const KANSEI_RT_APPROXIMATE : u32 = 64u;
+// a lamp whose light RtLocalLightsEffect adds: the diffuse GI's rays leave out what it emits
+// (RtSurface::with_lamp)
+const KANSEI_RT_LAMP : u32 = 128u;
+// bits 24-27: a thin sheet's translucency in fifteenths (RtSurface::with_translucency)
+const KANSEI_RT_TRANSLUCENCY_SHIFT : u32 = 24u;
 
 // A unit normal, octahedral, two snorm16 (RtMesh's packing).
 fn kansei_rt_pack_normal(n: vec3f) -> u32 {

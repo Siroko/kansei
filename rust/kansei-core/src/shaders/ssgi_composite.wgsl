@@ -20,7 +20,8 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     let color = textureLoad(colorTex, gid.xy, 0);
     let px = vec2i(gid.xy);
     let depth = ssgiDepth(px);
-    let albedo = textureLoad(albedoTex, px, 0).rgb;
+    // (a metal's, kansei_gbuffer_out_metal, less its share of metal)
+    let albedo = textureLoad(albedoTex, px, 0).rgb * (1.0 - saturate(-textureLoad(normalTex, px, 0).w));
     if (depth >= 1.0 || all(albedo <= vec3f(0.0))) {
         textureStore(outTex, gid.xy, select(color, vec4f(0.0, 0.0, 0.0, color.a), sp.debug != 0u));
         return;

@@ -2,19 +2,25 @@
 //! a grid of coloured lamps under boxes that hide some of them. The floor's light is what the CPU
 //! sums, lamp by lamp, each with its own ray to the boxes, away from the penumbrae; with every lamp
 //! seen the image is exact and holds still from frame to frame; dark lamps cost nothing and light
-//! nothing; and a ball of clear glass gathers a lamp's light under it. Through the grid's cells
+//! nothing; a ball of clear glass gathers a lamp's light under it; and the diffuse GI leaves out
+//! what a surface made `RtSurface::with_lamp` emits, and takes the bounce of what the lamps light
+//! (`RtLamps`). Through the grid's cells
 //! and, where the adapter has them, hardware ray queries. Skipped (passes) when no adapter is
 //! available.
 
 use glam::{Vec3 as GVec3, Vec4Swizzles};
+use kansei_core::buffers::{BufferType, ComputeBuffer, InstanceAttribute, VertexFormat};
 use kansei_core::cameras::Camera;
-use kansei_core::geometries::BoxGeometry;
+use kansei_core::geometries::{BoxGeometry, InstancedGeometry};
+use kansei_core::gi::SceneVoxelGiOptions;
 use kansei_core::materials::{Binding, Material, MaterialOptions, ShaderStages, GBUFFER_OUT_WGSL};
 use kansei_core::math::Vec3;
 use kansei_core::objects::{Renderable, Scene, SceneNode};
 use kansei_core::postprocessing::PostProcessingEffect;
 use kansei_core::renderers::{GBuffer, Renderer, RendererConfig};
-use kansei_core::rt::{RtBackend, RtGlassSphere, RtGridOptions, RtLocalLight, RtLocalLightsEffect, RtSurface, SceneRtGridOptions, RT_SHADOWS_GBUFFER_WGSL};
+use kansei_core::rt::{
+    pack_emission, RtBackend, RtDiffuseGiEffect, RtDiffuseGiOptions, RtGiDenoise, RtGiView, RtGlassSphere, RtGridOptions, RtLamps, RtLocalLight, RtLocalLightsEffect, RtPlacement, RtSurface, SceneRtGridOptions, RT_SHADOWS_GBUFFER_WGSL,
+};
 
 const W: u32 = 192;
 const H: u32 = 144;
@@ -168,7 +174,7 @@ impl Rig {
         RtLocalLightsEffect::new(self.renderer.rt_grid().unwrap().handle())
     }
 
-    fn run(&mut self, effect: &mut RtLocalLightsEffect, frames: usize) -> Vec<GVec3> {
+    fn run(&mut self, effect: &mut impl PostProcessingEffect, frames: usize) -> Vec<GVec3> {
         let view = self.output.create_view(&Default::default());
         for _ in 0..frames {
             self.renderer.render_scene_offscreen(&mut self.scene, &mut self.camera, &self.gbuffer);
@@ -289,4 +295,90 @@ fn a_glass_ball_gathers_a_lamps_light_under_it() {
     let (focus, ring, past) = (ratio(0.0), ratio(0.07), ratio(0.3));
     eprintln!("under a glass ball: {focus:.2} of the open light in its focus, {ring:.2} in the ring, {past:.3} past it");
     assert!(focus > 3.0 && ring < 0.7 && (past - 1.0).abs() < 0.01, "{focus} {ring} {past}");
+}
+
+/// A glowing box over the floor lights it through the diffuse GI's rays, and no longer once it is a
+/// lamp.
+#[test]
+fn the_gi_leaves_out_what_a_lamp_emits() {
+    let light = |lamp: bool| -> Option<f32> {
+        let mut rig = Rig::new(RtBackend::Auto, false)?;
+        rig.renderer.enable_voxel_gi(SceneVoxelGiOptions::default());
+        // one instance, its record its radiance
+        let device = rig.renderer.device();
+        let records = wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&[pack_emission([40.0; 3])]),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+        });
+        let records = ComputeBuffer::from_external("Glow", records, BufferType::Storage).with_vertex_layout(4, vec![InstanceAttribute { shader_location: 3, offset: 0, format: VertexFormat::Uint32 }]);
+        let surface = RtSurface::new([0.5; 3]).with_record_surface(None, Some(0));
+        let mut glow = Renderable::new(InstancedGeometry::new(BoxGeometry::new(0.3, 0.3, 0.3), 1, vec![records]), material()).with_rt(if lamp { surface.with_lamp() } else { surface });
+        glow.rt_placement = Some(RtPlacement::Wgsl("fn kansei_rt_place(record: u32, p: vec3f) -> vec3f { return p; }".into()));
+        glow.object.set_position(0.0, 0.5, 0.0);
+        rig.scene.add(SceneNode::Renderable(glow));
+        let gi = rig.renderer.voxel_gi().unwrap().volume();
+        let mut effect = RtDiffuseGiEffect::with_volume(gi, rig.renderer.rt_grid().unwrap().handle(), RtDiffuseGiOptions { max_distance: 3.0, ambient: 0.0, ..Default::default() });
+        effect.view = RtGiView::Signal;
+        let image = rig.run(&mut effect, 32);
+        Some(image.iter().map(|c| c.x).sum::<f32>() / image.len() as f32)
+    };
+    let (Some(glows), Some(lamp)) = (light(false), light(true)) else { return eprintln!("no GPU adapter: skipping") };
+    eprintln!("the GI from a glowing box: {glows:.3}, from a lamp: {lamp:.4}");
+    assert!(glows > 0.1 && lamp < 0.02 * glows, "{glows} {lamp}");
+}
+
+/// A wall a lamp lights sends its light on to the floor before it, through the diffuse GI's rays, as
+/// much as the CPU sums over the wall (the rays' own mean, before the denoiser).
+#[test]
+fn the_gi_takes_the_bounce_of_what_a_lamp_lights() {
+    let Some(mut rig) = Rig::new(RtBackend::Auto, false) else { return eprintln!("no GPU adapter: skipping") };
+    rig.renderer.enable_voxel_gi(SceneVoxelGiOptions::default());
+    // its face at z = -0.9
+    let mut wall = Renderable::new(BoxGeometry::new(2.0, 0.8, 0.2), material()).with_rt(RtSurface::new([ALBEDO; 3]));
+    wall.object.set_position(0.0, 0.4, -1.0);
+    rig.scene.add(SceneNode::Renderable(wall));
+    let lamp = RtLocalLight::bulb(GVec3::new(0.0, 0.5, -0.4), [3.0; 3], 0.005);
+    let mut lamps = RtLamps::new(rig.renderer.device());
+    lamps.update(rig.renderer.queue(), &[lamp], GVec3::new(-1.5, -0.3, -1.5), GVec3::new(1.5, 1.2, 1.5));
+    let mut signal = |lit: bool| {
+        let gi = rig.renderer.voxel_gi().unwrap().volume();
+        let options = RtDiffuseGiOptions { max_distance: 3.0, ambient: 0.0, denoise: RtGiDenoise::Off, ..Default::default() };
+        let mut effect = RtDiffuseGiEffect::with_volume(gi, rig.renderer.rt_grid().unwrap().handle(), options);
+        effect.view = RtGiView::Signal;
+        effect.set_lamps(lit.then_some(lamps.buffer()));
+        let mut mean = vec![GVec3::ZERO; (W * H) as usize];
+        for _ in 0..200 {
+            mean.iter_mut().zip(rig.run(&mut effect, 1)).for_each(|(m, c)| *m += c / 200.0);
+        }
+        mean
+    };
+    let (dark, lit) = (signal(false), signal(true));
+    let view = rig.camera.projection_matrix.to_glam() * rig.camera.view_matrix.to_glam();
+    // the irradiance over pi at a point of the floor, summed over the wall's patches
+    let bounce = |p: GVec3| {
+        let (nx, ny) = (100, 40);
+        let mut sum = 0.0;
+        for k in 0..nx * ny {
+            let q = GVec3::new(-1.0 + ((k % nx) as f32 + 0.5) * 2.0 / nx as f32, ((k / nx) as f32 + 0.5) * 0.8 / ny as f32, -0.9);
+            let to = lamp.position - q;
+            let window = 1.0 - (to.length() / lamp.range).powi(4);
+            let radiance = ALBEDO / std::f32::consts::PI * lamp.color[0] * window * window * to.z / to.length().powi(3);
+            let d = q - p;
+            sum += radiance * (d.y / d.length()) * (-d.z / d.length()) / d.length_squared();
+        }
+        sum * (2.0 / nx as f32) * (0.8 / ny as f32) / std::f32::consts::PI
+    };
+    let (mut sum, mut expect, mut none) = (0.0, 0.0, 0.0);
+    for k in 0..81 {
+        let p = GVec3::new(-0.4 + 0.1 * (k % 9) as f32, 0.0, -0.6 + 0.1 * (k / 9) as f32);
+        let c = view * p.extend(1.0);
+        let i = ((0.5 - c.y / c.w * 0.5) * H as f32) as usize * W as usize + ((c.x / c.w * 0.5 + 0.5) * W as f32) as usize;
+        sum += lit[i].x;
+        none += dark[i].x;
+        expect += bounce(p);
+    }
+    eprintln!("the wall's bounce on the floor: {:.4}, summed {:.4}; without the lamps {:.5}", sum / 81.0, expect / 81.0, none / 81.0);
+    assert!((sum / expect - 1.0).abs() < 0.04, "as much as the wall sends");
+    assert!(none < 0.01 * sum, "none without the lamps");
 }

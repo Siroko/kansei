@@ -68,6 +68,8 @@ fn srcSurfaceCone(origin: vec3f, dir: vec3f, n: vec3f, tanHalf: f32, startDist: 
 /// `kansei_rt_covered`: the texture's alpha at the uv, at least a half.
 const ALPHA_BINDINGS_WGSL: &str = "@group(1) @binding(3) var kansei_rt_alpha_texture : texture_2d<f32>;\n@group(1) @binding(4) var kansei_rt_alpha_sampler : sampler;\n";
 const DEFAULT_COVERED_WGSL: &str = "fn kansei_rt_covered(layer: u32, uv: vec2f) -> bool {\n    return textureSampleLevel(kansei_rt_alpha_texture, kansei_rt_alpha_sampler, uv, 0.0).a >= 0.5;\n}\n";
+/// The small lamps at the hits (`set_lamps`, group 1 binding 9).
+const LAMPS_BINDING_WGSL: &str = "@group(1) @binding(9) var<uniform> kansei_rt_lamps : KanseiRtLamps;\n";
 const COMMON_WGSL: &str = include_str!("shaders/rt_gi_common.wgsl");
 const PARAMS_WGSL: &str = "@group(0) @binding(20) var<uniform> gp : RtGiParams;\n";
 
@@ -80,12 +82,13 @@ pub(crate) fn trace_wgsl(clipmap: bool, backend: RtBackend, covered: &str) -> St
         format!("{}{}{VOLUME_SOURCE_WGSL}", crate::gi::VOXEL_CONES_WGSL, include_str!("../gi/shaders/voxel_irradiance.wgsl"))
     };
     super::hoist_wgsl_enables(&format!(
-        "{}\n{}\n{}\n{COMMON_WGSL}\n{PARAMS_WGSL}\n{}\n{}\n{ALPHA_BINDINGS_WGSL}{covered}\n{source}\n{}",
+        "{}\n{}\n{}\n{COMMON_WGSL}\n{PARAMS_WGSL}\n{}\n{}\n{ALPHA_BINDINGS_WGSL}{covered}\n{source}\n{}\n{LAMPS_BINDING_WGSL}\n{}",
         crate::atmosphere::SKY_LIGHTING_WGSL,
         crate::lights::SPOT_LIGHT_TYPES_WGSL,
         include_str!("../shaders/compute_shadows.wgsl"),
         backend.wgsl(),
         backend.bindings_wgsl(1, 0),
+        super::lamps::RT_LAMPS_WGSL,
         include_str!("shaders/rt_gi_trace.wgsl")
     ))
 }
@@ -112,7 +115,7 @@ pub(crate) fn trace_layout_entries(clipmap: bool, backend: RtBackend) -> [Vec<wg
         trace_entries.extend((40..46).map(|b| entry(b, d3)));
     }
     let mut grid_entries = backend.layout_entries(0, compute).to_vec();
-    grid_entries.extend([entry(3, tex(true)), entry(4, filtering), entry(5, storage_rw)]);
+    grid_entries.extend([entry(3, tex(true)), entry(4, filtering), entry(5, storage_rw), entry(9, uniform)]);
     [trace_entries, grid_entries]
 }
 
@@ -465,6 +468,7 @@ struct Gpu {
     no_accum: wgpu::Buffer,
     white: wgpu::TextureView,
     alpha_sampler: wgpu::Sampler,
+    no_lamps: wgpu::Buffer,
     stats: wgpu::Buffer,
     staging: wgpu::Buffer,
     /// the grid's group, with the grid generation and the alpha texture it was made with
@@ -535,6 +539,8 @@ pub struct RtDiffuseGiEffect {
     lights: ComputeShadows,
     sky_lighting: Option<wgpu::Buffer>,
     alpha_texture: Option<wgpu::TextureView>,
+    /// RtLamps' uniform (`set_lamps`)
+    lamps: Option<wgpu::Buffer>,
     frame: u32,
     prev_view_proj: Option<glam::Mat4>,
     last_camera_frame: Option<u32>,
@@ -607,6 +613,7 @@ impl RtDiffuseGiEffect {
             lights: ComputeShadows::new(),
             sky_lighting: None,
             alpha_texture: None,
+            lamps: None,
             frame: 0,
             prev_view_proj: None,
             last_camera_frame: None,
@@ -655,6 +662,18 @@ impl RtDiffuseGiEffect {
     /// The texture `kansei_rt_covered` reads (`kansei_rt_alpha_texture`).
     pub fn set_alpha_texture(&mut self, view: Option<&wgpu::TextureView>) {
         self.alpha_texture = view.cloned();
+    }
+
+    /// Light the hits by the small lamps of `RtLamps::buffer` too (`RtLocalLightsEffect`'s, which are
+    /// in no other list): one drawn at random by the light it gives there, with its shadow ray. None:
+    /// no lamps.
+    pub fn set_lamps(&mut self, lamps: Option<&wgpu::Buffer>) {
+        if self.lamps.as_ref() != lamps {
+            self.lamps = lamps.cloned();
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.grid_group = None;
+            }
+        }
     }
 
     /// Trace at another resolution (the targets are made anew, the history restarts).
@@ -816,6 +835,7 @@ impl RtDiffuseGiEffect {
                 address_mode_v: wgpu::AddressMode::Repeat,
                 ..Default::default()
             }),
+            no_lamps: super::lamps::no_lamps(device),
             stats: buffer("RtGi/Stats", 32, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC),
             staging: buffer("RtGi/StatsReadback", 32, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             grid_group: None,
@@ -1033,7 +1053,7 @@ impl PostProcessingEffect for RtDiffuseGiEffect {
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("RtGi/Grid"),
                 layout: &gpu.grid_bgl,
-                entries: &[e0, e1, e2, b(3, tex(alpha)), b(4, wgpu::BindingResource::Sampler(&gpu.alpha_sampler)), b(5, buf(&gpu.stats))],
+                entries: &[e0, e1, e2, b(3, tex(alpha)), b(4, wgpu::BindingResource::Sampler(&gpu.alpha_sampler)), b(5, buf(&gpu.stats)), b(9, buf(self.lamps.as_ref().unwrap_or(&gpu.no_lamps)))],
             });
             gpu.grid_group = Some((generation, self.alpha_texture.clone(), group));
         }

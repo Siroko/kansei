@@ -40,6 +40,8 @@
 //! - [`RtLocalLightsEffect`] lights the same surfaces by many small lamps (hundreds: bulbs,
 //!   glowing things): their light with nothing in the way summed exactly, the share of it that
 //!   arrives from a few shadow rays a texel toward lamps drawn by what they give there, denoised.
+//!   [`RtLamps`] brings the same lamps to the other effects' hits: the bounce they give, what
+//!   mirrors and glass show of the surfaces they light.
 //! - [`RtCausticsEffect`] adds what glass changes of that direct light (its shadow rays pass
 //!   through glass): photons from the sun and the spot lights through each glass caster, into a
 //!   tile of texels round it, the light it focuses less the light that passes straight through.
@@ -48,6 +50,7 @@ mod caustics;
 mod diffuse;
 mod effect;
 mod grid;
+mod lamps;
 mod local_lights;
 mod mesh;
 mod query;
@@ -59,6 +62,7 @@ pub use caustics::{RtCausticReceivers, RtCausticsEffect, RtCausticsOptions, RtCa
 pub use diffuse::{RtDiffuseGiEffect, RtDiffuseGiOptions, RtGiDenoise, RtGiHitLighting, RtGiKernel, RtGiMode, RtGiResolution, RtGiShadows, RtGiStats, RtGiView};
 pub use effect::{RtGlass, RtReflectionStats, RtReflectionsEffect, RtReflectionsOptions, RtReflectionsView, RtTraceResolution};
 pub use grid::{RtBackend, RtGrid, RtGridBindings, RtGridHandle, RtGridOptions, RtGridStats, RtPlacement, RtSource, RtSurface, RT_MAX_CELLS, RT_TRIANGLE_BYTES};
+pub use lamps::{RtLamps, RT_LAMPS_MAX};
 pub use local_lights::{RtGlassSphere, RtLocalLight, RtLocalLightsEffect, RtLocalLightsView, RT_LOCAL_TILE_LIGHTS};
 pub use mesh::{split_large_triangles, transform_box, RtGpuMesh, RtMesh};
 pub use scene::{RtInstance, RtScene};
@@ -391,6 +395,10 @@ mod tests {
         assert_eq!(RtSurface::new([1.0; 3]).with_alpha_layer(2).with_smooth_normals().surface_word(), 1 | 2 << 8 | 4);
         // glass (KANSEI_RT_GLASS) is smooth too
         assert_eq!(RtSurface::glass([0.9; 3]).surface_word(), 4 | 8);
+        assert_eq!(RtSurface::new([1.0; 3]).with_lamp().surface_word(), 128);
+        // the translucency in fifteenths, over the albedo's layer
+        assert_eq!(RtSurface::new([1.0; 3]).with_translucency(1.0).surface_word(), 15 << 24);
+        assert_eq!(RtSurface::new([1.0; 3]).with_albedo_layer(255).with_translucency(0.4).surface_word(), 16 | 255 << 16 | 6 << 24);
         // the albedo's alpha is 1 - F0: opaque for a matte surface
         assert_eq!(RtSurface::new([1.0, 0.0, 0.0]).albedo_word(), 255 | 255 << 24);
         assert_eq!(RtSurface::new([0.0; 3]).with_specular(0.04).albedo_word() >> 24, 245);

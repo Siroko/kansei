@@ -46,6 +46,9 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     if ((rp.flags & RT_REFLECT_ALPHA) != 0u) {
         flags = 0u;
     }
+    if (rp.lampRoughness > 0.0) {
+        rtLampGlow = 1.0 - smoothstep(rp.lampRoughness, rp.lampRoughness * 1.5, s.roughness);
+    }
     let ray = rtSceneRay(origin, r, s.n, lobe, flags);
     let radiance = ray.radiance;
     let cost = ray.cost.x + ray.cost.y;

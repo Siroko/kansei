@@ -400,6 +400,10 @@ pub struct RtSurface {
     /// surface pass through the copy within `RT_APPROXIMATE_SKIN` of where they leave it, so the
     /// copy lying a little above or below doesn't bend them twice.
     pub approximate: bool,
+    /// A lamp (a bulb, a glow tube) whose light `RtLocalLightsEffect` adds: `RtDiffuseGiEffect`'s
+    /// rays leave out what it emits, which would count it twice and, small and bright, is what they
+    /// are noisiest at. Reflections and glass still show it.
+    pub lamp: bool,
     /// A layer of the albedo texture array the reflections' hits read by uv
     /// (`RtReflectionsEffect::set_albedo_texture`), times `albedo`: a textured surface in a
     /// mirror. Needs the triangles' uvs (not `smooth_normals`).
@@ -418,23 +422,35 @@ pub struct RtSurface {
     /// polished floor seen in a mirror or through glass reflects the sky at grazing angles, as it
     /// does on screen.
     pub specular: f32,
+    /// A thin sheet that lets light through (paper, a leaf, a ribbon of coloured glass): the share
+    /// of the light it scatters that leaves on the far side (0 opaque, the default; 0.5 as much on
+    /// either; kept to a fifteenth). The hits `RtReflectionsEffect`'s reflections and glass light
+    /// themselves take the lights and the irradiance behind the sheet by it, and `1 - translucency`
+    /// of those in front.
+    pub translucency: f32,
 }
 
 impl RtSurface {
     pub fn new(albedo: [f32; 3]) -> Self {
-        Self { albedo, alpha_layer: None, smooth_normals: false, glass: false, albedo_layer: None, self_lit: false, approximate: false, record_albedo: None, record_emission: None, specular: 0.0 }
+        Self { albedo, alpha_layer: None, smooth_normals: false, glass: false, albedo_layer: None, self_lit: false, approximate: false, lamp: false, record_albedo: None, record_emission: None, specular: 0.0, translucency: 0.0 }
     }
 
     /// The surface of a glass object (the triangles `RtReflectionsEffect` refracts through, with
     /// smooth normals) whose material is `StandardLitOptions::glass`: `tint` its albedo, for the
     /// rays that pass through it.
     pub fn glass(tint: [f32; 3]) -> Self {
-        Self { albedo: tint, alpha_layer: None, smooth_normals: true, glass: true, albedo_layer: None, self_lit: false, approximate: false, record_albedo: None, record_emission: None, specular: 0.0 }
+        Self { albedo: tint, alpha_layer: None, smooth_normals: true, glass: true, albedo_layer: None, self_lit: false, approximate: false, lamp: false, record_albedo: None, record_emission: None, specular: 0.0, translucency: 0.0 }
     }
 
     /// See `approximate`.
     pub fn with_approximate(mut self) -> Self {
         self.approximate = true;
+        self
+    }
+
+    /// See `lamp`.
+    pub fn with_lamp(mut self) -> Self {
+        self.lamp = true;
         self
     }
 
@@ -447,6 +463,12 @@ impl RtSurface {
     /// See `specular`.
     pub fn with_specular(mut self, f0: f32) -> Self {
         self.specular = f0.clamp(0.0, 1.0);
+        self
+    }
+
+    /// See `translucency`.
+    pub fn with_translucency(mut self, share: f32) -> Self {
+        self.translucency = share.clamp(0.0, 1.0);
         self
     }
 
@@ -482,7 +504,9 @@ impl RtSurface {
             | if self.glass { 8 } else { 0 }
             | if self.self_lit { 32 } else { 0 }
             | if self.approximate { 64 } else { 0 }
+            | if self.lamp { 128 } else { 0 }
             | self.albedo_layer.filter(|_| !self.smooth_normals).map_or(0, |layer| 16 | (layer as u32) << 16)
+            | ((self.translucency.clamp(0.0, 1.0) * 15.0).round() as u32) << 24
     }
 
     pub(crate) fn albedo_word(&self) -> u32 {

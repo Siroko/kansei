@@ -126,7 +126,7 @@ struct ParamsGpu {
 /// The WGSL `LocalLight`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-struct LightGpu {
+pub(super) struct LightGpu {
     position: [f32; 3],
     radius: f32,
     color: [f32; 3],

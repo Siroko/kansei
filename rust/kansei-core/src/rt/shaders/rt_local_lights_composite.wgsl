@@ -107,7 +107,9 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     // (2 - the alpha), a dielectric's F0 0.04
     let reflective = rawN.w < 0.999;
     let specular = clamp(2.0 - rawN.w, 0.0, 1.0);
-    let f0 = vec3f(select(0.04 * specular, 1.0 - rawN.w, reflective));
+    // (a metal, the alpha under 0: its share of metal, its colour in the albedo)
+    let metallic = saturate(-rawN.w);
+    let f0 = select(vec3f(select(0.04 * specular, 1.0 - rawN.w, reflective)), mix(vec3f(0.04), albedo.rgb, metallic), rawN.w < 0.0);
     let f90 = select(specular, 1.0, reflective);
     var gloss = select(0.0, 1.0, marked);
     if (reflective) {
@@ -130,7 +132,7 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_inde
     if (marked) {
         arrives = lcArrives(px, -lcViewPos(uv, depth).z, n);
     }
-    let direct = (albedo.rgb / LOCAL_PI * diffuse + shine * gloss) * arrives * lp.intensity;
+    let direct = (albedo.rgb * (1.0 - metallic) / LOCAL_PI * diffuse + shine * gloss) * arrives * lp.intensity;
     var out = vec4f(color.rgb + direct, color.a);
     if (lp.view == 1u) {
         out = vec4f(arrives, color.a);

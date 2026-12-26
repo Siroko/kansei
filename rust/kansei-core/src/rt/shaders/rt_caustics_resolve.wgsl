@@ -166,7 +166,8 @@ fn composite(@builtin(global_invocation_id) gid : vec3u) {
         }
         white *= lookup.intensity;
         white /= 3.14159265;
-        e = white * albedo.rgb;
+        // (a metal's, kansei_gbuffer_out_metal, less its share of metal)
+        e = white * albedo.rgb * (1.0 - saturate(-textureLoad(normalTex, px, 0).w));
     }
     if (cc.view == 1u) {
         textureStore(outputTex, px, vec4f(max(vec3f(40.0) + white, vec3f(0.0)), color.a));

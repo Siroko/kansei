@@ -18,7 +18,8 @@ fn ssaoAmbient(px: vec2i, color: vec3f) -> vec3f {
     if (params.ambient == 2u) {
         return max(color - textureLoad(emissiveTex, g, 0).rgb, vec3f(0.0));
     }
-    let albedo = textureLoad(albedoTex, g, 0);
+    // (a metal's, kansei_gbuffer_out_metal, less its share of metal)
+    let albedo = textureLoad(albedoTex, g, 0) * vec4f(vec3f(1.0 - saturate(-textureLoad(normalTex, g, 0).w)), 1.0);
     if (albedo.a < 0.5 || all(albedo.rgb <= vec3f(0.0))) { return vec3f(0.0); }
     let viewN = ssaoViewNormal(px, ssaoViewPosAt(px));
     let n = normalize((params.invView * vec4f(viewN, 0.0)).xyz);
