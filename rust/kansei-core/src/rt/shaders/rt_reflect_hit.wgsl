@@ -37,59 +37,96 @@ fn rtVisible(o: vec3f, d: vec3f, tMax: f32) -> f32 {
     return select(1.0, 0.0, hit.found);
 }
 
-// Whether nothing in the grid lies between o and `to`.
-fn rtLit(o: vec3f, to: vec3f) -> f32 {
-    let dist = distance(o, to);
-    return rtVisible(o, (to - o) / dist, dist - 1e-3);
-}
-
 // The light leaving a hit the camera doesn't see (a Lambertian surface of its albedo there,
 // kansei_rt_hit_albedo: the triangle's, or what the effect's albedo hook makes of it):
 // the lights' direct light, shadowed by rays through the grid, plus the irradiance the voxels hold
 // round it (srcIrradiance, voxel GI's own hemisphere of cones). A thin sheet
 // (kansei_rt_translucency) is lit from behind too.
+// (A loop of one call for the two sides, as in rtIrradiance: a shader compiler inlines the walk through
+// the grid at every call, and D3D's takes seconds for each copy.)
 fn rtLitHit(p: vec3f, ng: vec3f, n: vec3f, triangle: u32, bary: vec2f) -> vec3f {
     let lift = ng * (0.05 * kansei_rt_grid.cell);
     let through = kansei_rt_translucency(triangle);
-    var e = rtIrradiance(p, p + lift, n) * (1.0 - through);
-    if (through > 0.0) {
-        e += rtIrradiance(p, p - lift, -n) * through;
+    var e = vec3f(0.0);
+    for (var k = 0u; k < 2u; k++) {
+        let behind = k == 1u;
+        if (behind && through <= 0.0) {
+            break;
+        }
+        let side = select(1.0, -1.0, behind);
+        e += rtIrradiance(p, p + lift * side, n * side) * select(1.0 - through, through, behind);
     }
     return kansei_rt_hit_albedo(triangle, p, bary) / 3.14159265 * max(e, vec3f(0.0));
 }
 
-// The light arriving at p on the side n faces, its shadow rays from o.
+// The light arriving at p on the side n faces, its shadow rays from o: one loop over the directional,
+// the point and the spot lights and the two strongest of the small lamps (RtLamps: all of their light,
+// less what those two don't bring there), with one shadow ray for them all.
 fn rtIrradiance(p: vec3f, o: vec3f, n: vec3f) -> vec3f {
+    let lamps = kansei_rt_lamps_sum(p, n);
+    var lampLight = lamps.light;
     var e = vec3f(0.0);
-    for (var i = 0u; i < rtLights.numDir; i++) {
-        let light = rtLights.lights[i];
-        let l = -normalize(light.a.xyz);
-        let ndl = dot(n, l);
-        if (ndl > 0.0) {
-            e += light.b.rgb * ndl * rtVisible(o, l, rp.maxDistance);
+    let points = rtLights.numDir;
+    let spots = points + rtLights.numPoint;
+    let small = spots + rtSpots.count;
+    for (var i = 0u; i < small + 2u; i++) {
+        // the light it brings where nothing is in its way, and the way to it
+        var light = vec3f(0.0);
+        var to = vec3f(0.0);
+        var reach = 0.0;
+        if (i < points) {
+            let l = rtLights.lights[i];
+            to = -normalize(l.a.xyz);
+            reach = rp.maxDistance;
+            let ndl = dot(n, to);
+            if (ndl <= 0.0) {
+                continue;
+            }
+            light = l.b.rgb * ndl;
+        } else if (i < small) {
+            var at = vec3f(0.0);
+            if (i < spots) {
+                let l = rtLights.lights[i];
+                at = l.a.xyz;
+                let d = at - p;
+                let dist = length(d);
+                if (dist > l.a.w || dist < 1e-4) {
+                    continue;
+                }
+                let ndl = dot(n, d / dist);
+                if (ndl <= 0.0) {
+                    continue;
+                }
+                let falloff = (1.0 - dist / l.a.w) * (1.0 - dist / l.a.w);
+                light = l.b.rgb * ndl * falloff;
+            } else {
+                let l = rtSpots.lights[i - spots];
+                at = l.position;
+                let s = kansei_spot_sample(l, p);
+                let ndl = dot(n, s.toLight);
+                if (ndl <= 0.0 || max(s.illuminance.r, max(s.illuminance.g, s.illuminance.b)) <= 0.0) {
+                    continue;
+                }
+                light = s.illuminance * ndl;
+            }
+            let dist = distance(o, at);
+            to = (at - o) / dist;
+            reach = dist - 1e-3;
+        } else {
+            let first = i == small;
+            light = select(lamps.second.light, lamps.first.light, first);
+            to = select(lamps.second.to, lamps.first.to, first);
+            reach = select(lamps.second.reach, lamps.first.reach, first);
+            if (!any(light > vec3f(0.0)) || reach <= 1e-3) {
+                continue;
+            }
         }
-    }
-    for (var i = 0u; i < rtLights.numPoint; i++) {
-        let light = rtLights.lights[rtLights.numDir + i];
-        let d = light.a.xyz - p;
-        let dist = length(d);
-        if (dist > light.a.w || dist < 1e-4) {
-            continue;
+        let seen = rtVisible(o, to, reach);
+        if (i < small) {
+            e += light * seen;
+        } else {
+            lampLight -= light * (1.0 - seen);
         }
-        let ndl = dot(n, d / dist);
-        if (ndl > 0.0) {
-            let falloff = (1.0 - dist / light.a.w) * (1.0 - dist / light.a.w);
-            e += light.b.rgb * ndl * falloff * rtLit(o, light.a.xyz);
-        }
-    }
-    for (var i = 0u; i < rtSpots.count; i++) {
-        let light = rtSpots.lights[i];
-        let s = kansei_spot_sample(light, p);
-        let ndl = dot(n, s.toLight);
-        if (ndl <= 0.0 || max(s.illuminance.r, max(s.illuminance.g, s.illuminance.b)) <= 0.0) {
-            continue;
-        }
-        e += s.illuminance * ndl * rtLit(o, light.position);
     }
     if ((rp.flags & RT_REFLECT_NO_INDIRECT) == 0u) {
         e += srcIrradiance(o, n) * rp.indirectScale;
@@ -97,20 +134,7 @@ fn rtIrradiance(p: vec3f, o: vec3f, n: vec3f) -> vec3f {
     // the light glass and water focus there (and take away), from the includer: none, or a caustics
     // map (RtCausticsEffect)
     e += kansei_rt_hit_caustics(p, n);
-    e += rtLampLight(o, p, n);
-    return max(e, vec3f(0.0));
-}
-
-// The small lamps' light at p (RtLamps): all of it, less what the two strongest don't bring there.
-fn rtLampLight(o: vec3f, p: vec3f, n: vec3f) -> vec3f {
-    let sum = kansei_rt_lamps_sum(p, n);
-    var e = sum.light;
-    if (any(sum.first.light > vec3f(0.0)) && sum.first.reach > 1e-3) {
-        e -= sum.first.light * (1.0 - rtVisible(o, sum.first.to, sum.first.reach));
-    }
-    if (any(sum.second.light > vec3f(0.0)) && sum.second.reach > 1e-3) {
-        e -= sum.second.light * (1.0 - rtVisible(o, sum.second.to, sum.second.reach));
-    }
+    e += max(lampLight, vec3f(0.0));
     return max(e, vec3f(0.0));
 }
 
