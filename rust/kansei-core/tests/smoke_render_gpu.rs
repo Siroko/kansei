@@ -15,9 +15,11 @@ use kansei_core::simulations::smoke::*;
 
 const BACKGROUND: f32 = 0.3;
 
+/// The adapter the renderer would take: `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF`
+/// choose another (a PC with two cards runs these on the integrated one by itself).
 fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::default();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(&instance, None)) else {
         eprintln!("no GPU adapter: skipping");
         return None;
     };

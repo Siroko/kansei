@@ -370,18 +370,26 @@ fn mouseDrag(axis: u32, value: f32, p: vec3f) -> f32 {
     return mix(value, toward, w * (1.0 - exp(-20.0 * st.dt)));
 }
 
+// One face's velocity after the forces, from the one it had.
+fn forced(axis: u32, was: f32, q: vec3i, p: vec3f) -> f32 {
+    if (q[axis] == 0) { return 0.0; }   // the wall
+    let v = was + st.dt * faceForce(axis, q, p);
+    return mouseDrag(axis, sourceVelocity(axis, v, p), p);
+}
+
+// (An axis at a time, not in a loop over them: NVIDIA's Vulkan driver 617.42 made that loop one
+// that never ends as soon as the mouse was active, and the device was lost.)
 @compute @workgroup_size(4, 4, 4)
 fn forces(@builtin(global_invocation_id) gid : vec3u) {
     if (!inGrid(gid)) { return; }
     let q = vec3i(gid);
     let f = vec3f(gid);
-    var vel = textureLoad(velocityIn, gid, 0).xyz;
-    var faces = array<vec3f, 3>(f + vec3f(0.0, 0.5, 0.5), f + vec3f(0.5, 0.0, 0.5), f + vec3f(0.5, 0.5, 0.0));
-    for (var a = 0u; a < 3u; a++) {
-        if (gid[a] == 0u) { vel[a] = 0.0; continue; }   // the wall
-        var v = vel[a] + st.dt * faceForce(a, q, faces[a]);
-        vel[a] = mouseDrag(a, sourceVelocity(a, v, faces[a]), faces[a]);
-    }
+    let was = textureLoad(velocityIn, gid, 0).xyz;
+    let vel = vec3f(
+        forced(0u, was.x, q, f + vec3f(0.0, 0.5, 0.5)),
+        forced(1u, was.y, q, f + vec3f(0.5, 0.0, 0.5)),
+        forced(2u, was.z, q, f + vec3f(0.5, 0.5, 0.0)),
+    );
     storeVector(gid, vec4f(vel, 0.0));
 }
 
