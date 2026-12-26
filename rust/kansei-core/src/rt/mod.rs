@@ -297,6 +297,46 @@ mod tests {
         );
     }
 
+    /// How many copies of `callee` a compiler that inlines every call makes of it in `entry`.
+    fn inlined_copies(module: &naga::Module, entry: &str, callee: &str) -> usize {
+        fn of_block(module: &naga::Module, block: &naga::Block, callee: &str) -> usize {
+            block
+                .iter()
+                .map(|statement| match statement {
+                    naga::Statement::Call { function, .. } => {
+                        let f = &module.functions[*function];
+                        if f.name.as_deref() == Some(callee) {
+                            1
+                        } else {
+                            of_block(module, &f.body, callee)
+                        }
+                    }
+                    naga::Statement::Block(b) => of_block(module, b, callee),
+                    naga::Statement::If { accept, reject, .. } => of_block(module, accept, callee) + of_block(module, reject, callee),
+                    naga::Statement::Switch { cases, .. } => cases.iter().map(|c| of_block(module, &c.body, callee)).sum(),
+                    naga::Statement::Loop { body, continuing, .. } => of_block(module, body, callee) + of_block(module, continuing, callee),
+                    _ => 0,
+                })
+                .sum()
+        }
+        let entry = module.entry_points.iter().find(|e| e.name == entry).unwrap_or_else(|| panic!("no entry point {entry}"));
+        of_block(module, &entry.function.body, callee)
+    }
+
+    /// D3D's shader compiler inlines every call, and takes most of a second for each copy of the walk
+    /// through the grid: a light, a side, a path or a pixel more is a turn of a loop, not a call.
+    #[test]
+    fn reflections_and_glass_hold_few_copies_of_the_grids_walk() {
+        let surface = format!("fn kansei_rt_covered(layer: u32, uv: vec2f) -> bool {{ return true; }}\n{}", super::effect::DEFAULT_HIT_ALBEDO_WGSL);
+        for clipmap in [true, false] {
+            let trace = validate("reflection trace", &super::effect::trace_wgsl(clipmap, RtBackend::Software, &surface));
+            let glass = validate("glass", &super::effect::glass_wgsl(clipmap, RtBackend::Software, &surface));
+            let copies = [inlined_copies(&trace, "main", "kansei_rt_trace"), inlined_copies(&glass, "main", "kansei_rt_trace"), inlined_copies(&glass, "main_checker", "kansei_rt_trace")];
+            // the ray, the shadow rays; the point within the pixel, the ray (off the glass, then through it), the shadow rays
+            assert_eq!(copies, [2, 3, 3], "clipmap {clipmap}: the trace, the glass and its checkerboard");
+        }
+    }
+
     #[test]
     fn shaders_validate_diffuse_gi() {
         for clipmap in [true, false] {

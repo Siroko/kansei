@@ -58,7 +58,9 @@ fn glassFacet(g: Glass, n: vec3f, px: vec2u, seed: u32) -> vec3f {
 }
 
 // One path into the glass at p (view direction v, surface normal n facing the eye): the
-// reflection off it plus the light through it.
+// reflection off it plus the light through it, two turns of one loop. (A shader compiler inlines the
+// walk through the grid, and all of a hit's lighting, at every call, and D3D's takes seconds for each
+// copy: so a ray, a light, a side or a pixel more is a turn of a loop round one call.)
 fn glassPath(g: Glass, p: vec3f, v: vec3f, n: vec3f, px: vec2u, k: u32, samples: u32, flags: u32) -> GlassPath {
     var out : GlassPath;
     let eye = rp.invView[3].xyz;
@@ -78,79 +80,104 @@ fn glassPath(g: Glass, p: vec3f, v: vec3f, n: vec3f, px: vec2u, k: u32, samples:
     }
     // (a weak reflection's hits from the voxels: rtCheapHits; none here when the reflections'
     // trace draws it, RT_REFLECT_GLASS_SHARED)
-    var mirror : RtRay;
-    if ((rp.flags & RT_REFLECT_GLASS_SHARED) == 0u) {
-        rtCheapHits = fr < CHEAP_REFLECTION;
-        mirror = rtSceneRay(p + n * lift, r, n, 0.0, flags);
-        rtCheapHits = false;
-    }
-    out.cost = mirror.cost.x + mirror.cost.y;
+    var mirror = vec3f(0.0);
     // the light through it, meeting the glass's surfaces (and only those of other glass in its way)
-    var throughput = vec3f(1.0 - fr);
-    var d = refract(v, m, 1.0 / ior);
-    if (dot(d, d) < 0.5) {
-        d = refract(v, n, 1.0 / ior);
-    }
-    var o = p - n * lift;
-    var inside = true;
     var through = vec3f(0.0);
     let step = 0.05 * kansei_rt_grid.cell;
-    var ended = false;
-    for (var i = 0u; i < rp.glassInterfaces; i++) {
-        if ((rp.flags & RT_REFLECT_GRID) == 0u || !kansei_rt_contains(o)) {
-            through = throughput * rtFarField(o, d, d, 0.0, 0.0);
-            ended = true;
-            break;
-        }
-        // (the first leaves the surface the pixel shows: not through its coarse copy)
-        let hit = kansei_rt_trace(o, d, 0.0, rp.maxDistance, flags | KANSEI_RT_GLASS_HITS | select(0u, KANSEI_RT_NO_APPROXIMATE, i == 0u));
-        out.cost += hit.cells + hit.tests;
-        if (!hit.found) {
-            through = throughput * rtFarField(o, d, d, 0.0, kansei_rt_exit(o, d));
-            ended = true;
-            break;
-        }
-        let h = o + d * hit.t;
-        if (inside) {
-            throughput *= exp(-g.absorb * hit.t);
-        }
-        if (!rtIsGlass(hit.triangle)) {
-            through = throughput * rtHitRadiance(h, hit.normal, hit.triangle, hit.bary, d);
-            ended = true;
-            break;
-        }
-        // the coarse copy of the surface the path left (RtSurface::with_approximate): through it
-        if ((bitcast<u32>(kansei_rt_triangles[hit.triangle * 4u].w) & KANSEI_RT_APPROXIMATE) != 0u && distance(h, p) < RT_APPROXIMATE_SKIN) {
-            o = h + d * step;
+    for (var turn = 0u; turn < 2u; turn++) {
+        let mirrored = turn == 0u;
+        if (mirrored && (rp.flags & RT_REFLECT_GLASS_SHARED) != 0u) {
             continue;
         }
-        // a glass surface, bent by its interpolated normal (RtSurface::glass has smooth normals),
-        // facing where the ray came from as hit.normal does; frosted, by a microfacet round it
-        let ns = kansei_rt_shading_normal(hit.triangle, hit.bary, hit.normal);
-        var mi = glassFacet(g, ns, px, seed + 1u + i);
-        if (dot(mi, d) > -1e-3) {
-            mi = ns;
+        var throughput = vec3f(1.0);
+        var d = r;
+        var o = p + n * lift;
+        if (!mirrored) {
+            throughput = vec3f(1.0 - fr);
+            d = refract(v, m, 1.0 / ior);
+            if (dot(d, d) < 0.5) {
+                d = refract(v, n, 1.0 / ior);
+            }
+            o = p - n * lift;
         }
-        let c = clamp(-dot(d, mi), 0.0, 1.0);
-        let etaI = select(1.0, ior, inside);
-        let etaT = select(ior, 1.0, inside);
-        let f = rtFresnelDielectric(c, etaI, etaT);
-        if (f >= 1.0) {
-            d = reflect(d, mi);
-            o = h + hit.normal * step;
-            continue;
+        let origin = o;
+        var inside = !mirrored;
+        var light = vec3f(0.0);
+        var ended = false;
+        // (the reflection as rtSceneRay: glass the camera doesn't see is stepped through, straight)
+        let last = select(rp.glassInterfaces, 4u, mirrored);
+        for (var i = 0u; i < last; i++) {
+            if ((!mirrored || i == 0u) && ((rp.flags & RT_REFLECT_GRID) == 0u || !kansei_rt_contains(o))) {
+                light = throughput * rtFarField(o, d, select(d, n, mirrored), 0.0, 0.0);
+                ended = true;
+                break;
+            }
+            // (the first way in leaves the surface the pixel shows: not through its coarse copy)
+            let hit = kansei_rt_trace(o, d, 0.0, rp.maxDistance, flags | KANSEI_RT_GLASS_HITS | select(0u, KANSEI_RT_NO_APPROXIMATE, !mirrored && i == 0u));
+            out.cost += hit.cells + hit.tests;
+            if (!hit.found) {
+                light = throughput * rtFarField(o, d, select(d, n, mirrored), 0.0, kansei_rt_exit(o, d));
+                ended = true;
+                break;
+            }
+            let h = o + d * hit.t;
+            if (inside) {
+                throughput *= exp(-g.absorb * hit.t);
+            }
+            if (!rtIsGlass(hit.triangle)) {
+                rtCheapHits = mirrored && fr < CHEAP_REFLECTION;
+                light = throughput * rtHitRadiance(h, hit.normal, hit.triangle, hit.bary, d);
+                rtCheapHits = false;
+                ended = true;
+                break;
+            }
+            // the coarse copy of the surface the path left (RtSurface::with_approximate): through it
+            let copy = (bitcast<u32>(kansei_rt_triangles[hit.triangle * 4u].w) & KANSEI_RT_APPROXIMATE) != 0u && distance(h, select(p, origin, mirrored)) < RT_APPROXIMATE_SKIN;
+            if (mirrored && !copy) {
+                let s = rtScreenRadiance(h, hit.normal);
+                if (s.a > 0.5) {
+                    light = s.rgb;
+                    ended = true;
+                    break;
+                }
+            }
+            if (mirrored || copy) {
+                o = h + d * step;
+                continue;
+            }
+            // a glass surface, bent by its interpolated normal (RtSurface::glass has smooth normals),
+            // facing where the ray came from as hit.normal does; frosted, by a microfacet round it
+            let ns = kansei_rt_shading_normal(hit.triangle, hit.bary, hit.normal);
+            var mi = glassFacet(g, ns, px, seed + 1u + i);
+            if (dot(mi, d) > -1e-3) {
+                mi = ns;
+            }
+            let c = clamp(-dot(d, mi), 0.0, 1.0);
+            let etaI = select(1.0, ior, inside);
+            let etaT = select(ior, 1.0, inside);
+            let f = rtFresnelDielectric(c, etaI, etaT);
+            if (f >= 1.0) {
+                d = reflect(d, mi);
+                o = h + hit.normal * step;
+                continue;
+            }
+            d = refract(d, mi, etaI / etaT);
+            throughput *= 1.0 - f;
+            o = h - hit.normal * step;
+            inside = !inside;
         }
-        d = refract(d, mi, etaI / etaT);
-        throughput *= 1.0 - f;
-        o = h - hit.normal * step;
-        inside = !inside;
+        // out of surfaces with light still to carry (a ray caught bouncing inside a slab, or through
+        // glass behind glass): the far field along where it was going, rather than black
+        if (!ended) {
+            light = throughput * rtFarField(o, d, select(d, n, mirrored), 0.0, kansei_rt_exit(o, d));
+        }
+        if (mirrored) {
+            mirror = light;
+        } else {
+            through = light;
+        }
     }
-    // out of surfaces with light still to carry (a ray caught bouncing inside a slab, or through
-    // glass behind glass): the far field along where it was going, rather than black
-    if (!ended) {
-        through = throughput * rtFarField(o, d, d, 0.0, kansei_rt_exit(o, d));
-    }
-    out.radiance = fr * mirror.radiance + through;
+    out.radiance = fr * mirror + through;
     return out;
 }
 
@@ -288,60 +315,60 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     writeGlass(gid.xy, gp, light.rgb, light.a);
 }
 
-// The checkerboard (RtGlass::checkerboard).
+// The checkerboard (RtGlass::checkerboard): the traced pixel of the pair, then the other, in a loop round
+// one call of the trace (see glassPath).
 @compute @workgroup_size(8, 8)
 fn main_checker(@builtin(local_invocation_id) lid : vec3u, @builtin(workgroup_id) wid : vec3u) {
     let eye = rp.invView[3].xyz;
     let y = wid.y * 8u + lid.y;
     let o = (y + rp.frame) & 1u;
     let base = wid.x * 16u + 2u * lid.x;
-    let a = vec2u(base + o, y);
-    let b = vec2u(base + 1u - o, y);
     let last = vec2u(rp.fullSize) - 1u;
-    let insideA = all(vec2f(a) < rp.fullSize);
-    let insideB = all(vec2f(b) < rp.fullSize);
-    let ga = glassPixel(min(a, last), insideA);
-    var light = vec4f(0.0);
-    if (ga.valid) {
-        light = traceGlass(a, ga);
-    }
     let li = lid.y * 8u + lid.x;
-    glassShared[li] = vec4f(light.rgb, select(-1.0, distance(eye, ga.p), ga.valid));
-    glassNormals[li] = ga.n;
-    workgroupBarrier();
-    let gb = glassPixel(min(b, last), insideB);
-    var fill = vec4f(0.0);
-    if (gb.valid) {
-        let z = distance(eye, gb.p);
-        var acc = vec3f(0.0);
-        var w = 0.0;
-        // its own traced pixel, the next thread's along the row (right of b when a is left of it),
-        // the threads' above and below
-        var others = array<vec2i, 4>(vec2i(0, 0), vec2i(select(-1, 1, o == 0u), 0), vec2i(0, -1), vec2i(0, 1));
-        for (var k = 0; k < 4; k++) {
-            let q = vec2i(lid.xy) + others[k];
-            if (any(q < vec2i(0)) || any(q > vec2i(7))) {
-                continue;
-            }
-            let at = u32(q.y) * 8u + u32(q.x);
-            let s = glassShared[at];
-            if (s.a < 0.0) {
-                continue;
-            }
-            let wk = pow(max(dot(glassNormals[at], gb.n), 0.0), 8.0) * exp(-abs(s.a - z) / max(z * 0.02, 1e-3));
-            acc += s.rgb * wk;
-            w += wk;
+    for (var turn = 0u; turn < 2u; turn++) {
+        if (turn == 1u) {
+            workgroupBarrier();
         }
-        if (w > 0.05) {
-            fill = vec4f(acc / w, 0.0);
-        } else {
-            fill = traceGlass(b, gb);
+        let px = vec2u(base + select(1u - o, o, turn == 0u), y);
+        let inside = all(vec2f(px) < rp.fullSize);
+        let gp = glassPixel(min(px, last), inside);
+        var light = vec4f(0.0);
+        var traced = gp.valid;
+        if (turn == 1u && gp.valid) {
+            let z = distance(eye, gp.p);
+            var acc = vec3f(0.0);
+            var w = 0.0;
+            // its own traced pixel, the next thread's along the row (right of it when the traced one is
+            // left of it), the threads' above and below
+            var others = array<vec2i, 4>(vec2i(0, 0), vec2i(select(-1, 1, o == 0u), 0), vec2i(0, -1), vec2i(0, 1));
+            for (var k = 0; k < 4; k++) {
+                let q = vec2i(lid.xy) + others[k];
+                if (any(q < vec2i(0)) || any(q > vec2i(7))) {
+                    continue;
+                }
+                let at = u32(q.y) * 8u + u32(q.x);
+                let s = glassShared[at];
+                if (s.a < 0.0) {
+                    continue;
+                }
+                let wk = pow(max(dot(glassNormals[at], gp.n), 0.0), 8.0) * exp(-abs(s.a - z) / max(z * 0.02, 1e-3));
+                acc += s.rgb * wk;
+                w += wk;
+            }
+            if (w > 0.05) {
+                light = vec4f(acc / w, 0.0);
+                traced = false;
+            }
         }
-    }
-    if (insideA) {
-        writeGlass(a, ga, light.rgb, light.a);
-    }
-    if (insideB) {
-        writeGlass(b, gb, fill.rgb, fill.a);
+        if (traced) {
+            light = traceGlass(px, gp);
+        }
+        if (turn == 0u) {
+            glassShared[li] = vec4f(light.rgb, select(-1.0, distance(eye, gp.p), gp.valid));
+            glassNormals[li] = gp.n;
+        }
+        if (inside) {
+            writeGlass(px, gp, light.rgb, light.a);
+        }
     }
 }
