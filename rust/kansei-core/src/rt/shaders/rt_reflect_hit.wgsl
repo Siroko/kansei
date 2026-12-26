@@ -300,6 +300,7 @@ struct RtRay {
     radiance : vec3f,
     found    : bool,
     cost     : vec2u,   // cells, triangles
+    t        : f32,     // how far the hit is (m)
 }
 
 // The light a ray from `origin` (off surface normal `n`) brings back. Glass the camera doesn't see
@@ -329,6 +330,7 @@ fn rtSceneRay(origin: vec3f, d: vec3f, n: vec3f, tanHalf: f32, traceFlags: u32) 
                 if (s.a > 0.5) {
                     out.radiance = s.rgb;
                     out.found = true;
+                    out.t = distance(p, origin);
                     return out;
                 }
             }
@@ -337,6 +339,7 @@ fn rtSceneRay(origin: vec3f, d: vec3f, n: vec3f, tanHalf: f32, traceFlags: u32) 
         }
         out.radiance = rtHitRadiance(p, hit.normal, hit.triangle, hit.bary, d);
         out.found = true;
+        out.t = distance(p, origin);
         return out;
     }
     out.radiance = rtFarField(o, d, n, tanHalf, kansei_rt_exit(o, d));

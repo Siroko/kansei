@@ -4,8 +4,8 @@
 // image where the camera sees it, else the spot lights and the voxels, or the voxels alone: the
 // surface cache); past the grid's box, or on a miss, a narrow cone through the voxels, then the
 // sky. Glossy surfaces jitter the ray over their lobe (the history averages it). Output: rgb the
-// radiance, a 1 where traced (with the cost view, 1 + the cells and triangles the ray visited), 0
-// elsewhere. Prefixed with SKY_LIGHTING_WGSL, the spot light types, rt_reflect_common.wgsl,
+// radiance, a 1 where traced (with the cost view, 1 + the cells and triangles the ray visited; with
+// `roughSamples`, 1 + how far the ray went), 0 elsewhere. Prefixed with SKY_LIGHTING_WGSL, the spot light types, rt_reflect_common.wgsl,
 // RT_GRID_WGSL with its bindings in group 1, `kansei_rt_covered`, the voxel source (srcVoxelSize,
 // srcHitRadiance, srcCone, srcIrradiance) and rt_reflect_hit.wgsl.
 
@@ -62,6 +62,9 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     var a = 1.0;
     if (rp.view == 3u) {
         a = 1.0 + f32(cost);
+    } else if (rp.roughSamples > 0u) {
+        // (for the resolve: how wide the reflection is seen here)
+        a = 1.0 + select(rp.maxDistance, ray.t, ray.found);
     }
     textureStore(outTex, gid.xy, vec4f(min(radiance, vec3f(60000.0)), a));
 }
