@@ -12,7 +12,9 @@
 //!   and Fedkiw, Stam and Jensen 2001 ("Visual Simulation of Smoke"): semi-Lagrangian velocity on
 //!   a MAC grid, buoyancy from temperature, vorticity confinement, a Jacobi pressure projection,
 //!   the box's walls closed; density and temperature advected by MacCormack with Selle et al.
-//!   2008's clamp ("An Unconditionally Stable MacCormack Method").
+//!   2008's clamp ("An Unconditionally Stable MacCormack Method"), and the density's error in
+//!   mass given back within the clamp's limits (Bermejo and Conde 2002, "A Conservative
+//!   Quasi-Monotone Semi-Lagrangian Scheme"): only its `dissipation` takes gas out of the box.
 //!
 //! Dense smoke scatters with Wrenninge's multiple-scattering octaves (Wrenninge 2013,
 //! "Production Volume Rendering"), written so thin smoke scatters as the fog does.
