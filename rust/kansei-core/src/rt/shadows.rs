@@ -475,7 +475,8 @@ impl PostProcessingEffect for RtShadowsEffect {
             phi_depth: self.phi_depth.max(1e-3),
             phi_normal: self.phi_normal.max(0.0),
             intensity: self.intensity.max(0.0),
-            max_history: self.max_history.max(1.0),
+            // (the guide packs it under 64)
+            max_history: self.max_history.clamp(1.0, 63.0),
             mirror: self.mirror_roughness.max(0.0),
             moving_rays: self.moving_rays.clamp(1, 16),
             _pad: [0.0; 2],

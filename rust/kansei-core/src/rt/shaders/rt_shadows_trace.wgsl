@@ -84,7 +84,7 @@ fn shRays(px: vec2u, uv: vec2f, p: vec3f) -> ShRays {
         }
         let g = textureLoad(prevGuide, q, 0);
         if (k == 0 && (g.z <= 0.0 || abs(g.z - clip.w) > clip.w * 0.04)) { return many; }
-        if (g.z > 0.0 && g.w < RT_SHADOW_SHORT) { return many; }
+        if (g.z > 0.0 && shGuideFrames(g.w) < RT_SHADOW_SHORT) { return many; }
     }
     let pa = textureLoad(prevA, c, 0);
     let pb = textureLoad(prevB, c, 0);
