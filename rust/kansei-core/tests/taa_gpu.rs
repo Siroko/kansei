@@ -72,6 +72,13 @@ fn texture(device: &wgpu::Device, (w, h): (u32, u32), format: wgpu::TextureForma
 /// Resolve FRAMES jittered frames rendered at `input` into a W x H output, as the renderer does
 /// (8 jitter phases per output pixel); the grey level of each output pixel.
 fn resolve(device: &wgpu::Device, queue: &wgpu::Queue, scene: fn(f32, f32) -> f32, input: (u32, u32)) -> Vec<f32> {
+    resolve_ahead(device, queue, scene, input, None)
+}
+
+/// `resolve` with, given `ahead` = (distance, metres a frame), the scene that far ahead of a camera that
+/// moves forward by as much each frame: a thing going the camera's way, which stays where it is on
+/// the screen and writes so in the velocity target.
+fn resolve_ahead(device: &wgpu::Device, queue: &wgpu::Queue, scene: fn(f32, f32) -> f32, input: (u32, u32), ahead: Option<(f32, f32)>) -> Vec<f32> {
     let gbuffer = GBuffer::new(device, input.0, input.1, 1);
     let color = texture(device, input, wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
     let output = texture(device, (W, H), wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC);
@@ -80,10 +87,28 @@ fn resolve(device: &wgpu::Device, queue: &wgpu::Queue, scene: fn(f32, f32) -> f3
     let mut camera = Camera::new(40.0, 0.1, 100.0, W as f32 / H as f32);
     let scale = input.0 as f32 / W as f32;
     let phases = (8.0 / (scale * scale)).round() as u32;
+    if let Some((distance, _)) = ahead {
+        // (the velocity target's texels, zero in a new texture, say it doesn't move on the screen)
+        let clip = camera.projection_matrix.to_glam() * glam::Vec4::new(0.0, 0.0, -distance, 1.0);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &gbuffer.depth_view,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(clip.z / clip.w), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        queue.submit(std::iter::once(encoder.finish()));
+    }
     for frame in 0..FRAMES {
         let i = frame % phases + 1;
         let (jx, jy) = (halton(i, 2) - 0.5, halton(i, 3) - 0.5);
         camera.jitter = [2.0 * jx / input.0 as f32, 2.0 * jy / input.1 as f32];
+        if let Some((_, step)) = ahead {
+            camera.set_position(0.0, 0.0, -step * frame as f32);
+            camera.update_view_matrix();
+        }
         // the resolve's convention: the sample of rendered pixel k sits at k + 0.5 - jitter_px,
         // with jitter_px = (jx, -jy) (+y down)
         let mut rgba = Vec::with_capacity((input.0 * input.1 * 4) as usize);
@@ -104,6 +129,9 @@ fn resolve(device: &wgpu::Device, queue: &wgpu::Queue, scene: fn(f32, f32) -> f3
         let mut encoder = device.create_command_encoder(&Default::default());
         effect.render(device, queue, &mut encoder, &gbuffer, &color_view, &gbuffer.depth_view, &output_view, &camera, W, H);
         queue.submit(std::iter::once(encoder.finish()));
+        if ahead.is_some() {
+            camera.end_frame();
+        }
     }
 
     let row = (W * 8).div_ceil(256) * 256;
@@ -178,6 +206,24 @@ fn upscaled_edge_converges_without_a_staircase() {
     assert!(half_width < full_width * 1.5, "upscaled edge {half_width} wide, 1:1 {full_width}");
     assert!(two_thirds_err < 0.1, "edge upscaled from 0.67 off by {two_thirds_err} px");
     assert!(two_thirds_width < full_width * 1.5, "edge upscaled from 0.67 {two_thirds_width} wide, 1:1 {full_width}");
+}
+
+/// A ball rolling ahead of a chase camera is as far from it in each frame, not where a still thing would
+/// have been: its history is of the same surface.
+#[test]
+fn an_edge_that_goes_with_the_camera_keeps_its_history() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no GPU adapter: skipped");
+        return;
+    };
+    for input in [(86, 43), (W / 2, H / 2)] {
+        let error = |step| edge_error_and_width(&coverage(&resolve_ahead(&device, &queue, edge, input, Some((0.3, step)))));
+        // 0.3 m ahead at 0, 0.9 and 1.8 m/s, 60 frames a second
+        let ((still, _), (moving, _), (fast, _)) = (error(0.0), error(0.015), error(0.03));
+        eprintln!("edge RMS error from {input:?}: {still:.3} px standing, {moving:.3} and {fast:.3} px moving with the camera");
+        assert!(still < 0.1, "{still}");
+        assert!(moving < 0.1 && fast < 0.1, "a staircase: {moving}, {fast} px");
+    }
 }
 
 /// Mean darkness per column (the wire's width as the resolve sees it), away from the sides.
