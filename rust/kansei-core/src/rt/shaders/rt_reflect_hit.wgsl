@@ -46,9 +46,20 @@ fn rtLit(o: vec3f, to: vec3f) -> f32 {
 // The light leaving a hit the camera doesn't see (a Lambertian surface of its albedo there,
 // kansei_rt_hit_albedo: the triangle's, or what the effect's albedo hook makes of it):
 // the lights' direct light, shadowed by rays through the grid, plus the irradiance the voxels hold
-// round it (srcIrradiance, voxel GI's own hemisphere of cones).
+// round it (srcIrradiance, voxel GI's own hemisphere of cones). A thin sheet
+// (kansei_rt_translucency) is lit from behind too.
 fn rtLitHit(p: vec3f, ng: vec3f, n: vec3f, triangle: u32, bary: vec2f) -> vec3f {
-    let o = p + ng * (0.05 * kansei_rt_grid.cell);
+    let lift = ng * (0.05 * kansei_rt_grid.cell);
+    let through = kansei_rt_translucency(triangle);
+    var e = rtIrradiance(p, p + lift, n) * (1.0 - through);
+    if (through > 0.0) {
+        e += rtIrradiance(p, p - lift, -n) * through;
+    }
+    return kansei_rt_hit_albedo(triangle, p, bary) / 3.14159265 * max(e, vec3f(0.0));
+}
+
+// The light arriving at p on the side n faces, its shadow rays from o.
+fn rtIrradiance(p: vec3f, o: vec3f, n: vec3f) -> vec3f {
     var e = vec3f(0.0);
     for (var i = 0u; i < rtLights.numDir; i++) {
         let light = rtLights.lights[i];
@@ -86,7 +97,30 @@ fn rtLitHit(p: vec3f, ng: vec3f, n: vec3f, triangle: u32, bary: vec2f) -> vec3f 
     // the light glass and water focus there (and take away), from the includer: none, or a caustics
     // map (RtCausticsEffect)
     e += kansei_rt_hit_caustics(p, n);
-    return kansei_rt_hit_albedo(triangle, p, bary) / 3.14159265 * max(e, vec3f(0.0));
+    e += rtLampLight(o, p, n);
+    return max(e, vec3f(0.0));
+}
+
+// The small lamps' light at p (RtLamps): all of it, less what the two strongest don't bring there.
+fn rtLampLight(o: vec3f, p: vec3f, n: vec3f) -> vec3f {
+    let sum = kansei_rt_lamps_sum(p, n);
+    var e = sum.light;
+    if (any(sum.first.light > vec3f(0.0)) && sum.first.reach > 1e-3) {
+        e -= sum.first.light * (1.0 - rtVisible(o, sum.first.to, sum.first.reach));
+    }
+    if (any(sum.second.light > vec3f(0.0)) && sum.second.reach > 1e-3) {
+        e -= sum.second.light * (1.0 - rtVisible(o, sum.second.to, sum.second.reach));
+    }
+    return max(e, vec3f(0.0));
+}
+
+// How much of a lamp's own glow (RtSurface::with_lamp) the ray's image shows: 1, or less down to
+// none for a rough surface's ray, whose highlight of the lamp another effect adds (`lampRoughness`).
+var<private> rtLampGlow : f32 = 1.0;
+
+fn rtEmission(triangle: u32) -> vec3f {
+    let e = kansei_rt_emission(triangle);
+    return select(e, e * rtLampGlow, (kansei_rt_surface(triangle) & KANSEI_RT_LAMP) != 0u);
 }
 
 fn rtHash(p: vec2u, frame: u32) -> vec2f {
@@ -167,7 +201,7 @@ fn rtScreenRadianceAt(p: vec3f, n: vec3f, search: bool) -> vec4f {
     let px = vec2u(uv * rp.fullSize);
     let tolerance = max(1.5 * kansei_rt_grid.cell, 0.01 * distance(eye, p));
     let direct = rtScreenAt(px, p, n, tolerance);
-    if (direct.a > 0.5 || !search) {
+    if (direct.a > 0.5 || !search || rp.beside <= 0.0) {
         return direct;
     }
     // hidden by something nearer? then the same surface a few pixels either side
@@ -182,13 +216,13 @@ fn rtScreenRadianceAt(p: vec3f, n: vec3f, search: bool) -> vec4f {
         for (var side = 0; side < 4; side++) {
             let o = select(vec2i(select(-d, d, side == 1), 0), vec2i(0, select(-d, d, side == 3)), side >= 2);
             let q = vec2u(clamp(vec2i(px) + o, vec2i(0), last));
-            // its own point need only lie on p's plane, near p
+            // its own point need only lie on p's plane, near p (rp.beside)
             let dq = textureLoad(depthTex, q, 0);
             if (dq >= 1.0) {
                 continue;
             }
             let seen = rtWorldPos((vec2f(q) + 0.5) / rp.fullSize, dq);
-            if (abs(dot(seen - p, n)) > tolerance || distance(seen, p) > 1.0) {
+            if (abs(dot(seen - p, n)) > tolerance || distance(seen, p) > rp.beside) {
                 continue;
             }
             let s = rtScreenAt(q, seen, n, tolerance);
@@ -221,7 +255,9 @@ fn rtHitSpecular(triangle: u32, n: vec3f, d: vec3f) -> vec4f {
 // ray along d: the lit image where the camera sees it, else its light, its reflection of the sky
 // (RtSurface::specular) and its own emission.
 fn rtHitRadiance(p: vec3f, ng: vec3f, triangle: u32, bary: vec2f, d: vec3f) -> vec3f {
-    if ((rp.flags & RT_REFLECT_SCREEN) != 0u) {
+    // (a lamp whose glow the ray leaves out: not from the screen either)
+    let dimmed = rtLampGlow < 1.0 && (kansei_rt_surface(triangle) & KANSEI_RT_LAMP) != 0u;
+    if ((rp.flags & RT_REFLECT_SCREEN) != 0u && !dimmed) {
         let s = rtScreenRadianceAt(p, ng, false);
         if (s.a > 0.5) {
             return s.rgb;
@@ -240,9 +276,16 @@ fn rtHitRadiance(p: vec3f, ng: vec3f, triangle: u32, bary: vec2f, d: vec3f) -> v
     let n = kansei_rt_shading_normal(triangle, bary, ng);
     let specular = rtHitSpecular(triangle, n, d);
     if ((rp.flags & RT_REFLECT_DIRECT) != 0u && !rtCheapHits) {
-        return rtLitHit(p, ng, n, triangle, bary) * specular.a + specular.rgb + kansei_rt_emission(triangle);
+        return rtLitHit(p, ng, n, triangle, bary) * specular.a + specular.rgb + rtEmission(triangle);
     }
-    return srcHitRadiance(p, ng) * specular.a + specular.rgb + kansei_rt_emission(triangle);
+    // (the lamps, unshadowed)
+    let sheet = kansei_rt_translucency(triangle);
+    var lampLight = kansei_rt_lamps_sum(p, n).light * (1.0 - sheet);
+    if (sheet > 0.0) {
+        lampLight += kansei_rt_lamps_sum(p, -n).light * sheet;
+    }
+    let lamps = kansei_rt_hit_albedo(triangle, p, bary) / 3.14159265 * lampLight;
+    return (srcHitRadiance(p, ng) + lamps) * specular.a + specular.rgb + rtEmission(triangle);
 }
 
 // Past the grid (or outside it): the voxels from where the ray left it, then the sky (rtSky, the
@@ -257,6 +300,7 @@ struct RtRay {
     radiance : vec3f,
     found    : bool,
     cost     : vec2u,   // cells, triangles
+    t        : f32,     // how far the hit is (m)
 }
 
 // The light a ray from `origin` (off surface normal `n`) brings back. Glass the camera doesn't see
@@ -286,6 +330,7 @@ fn rtSceneRay(origin: vec3f, d: vec3f, n: vec3f, tanHalf: f32, traceFlags: u32) 
                 if (s.a > 0.5) {
                     out.radiance = s.rgb;
                     out.found = true;
+                    out.t = distance(p, origin);
                     return out;
                 }
             }
@@ -294,6 +339,7 @@ fn rtSceneRay(origin: vec3f, d: vec3f, n: vec3f, tanHalf: f32, traceFlags: u32) 
         }
         out.radiance = rtHitRadiance(p, hit.normal, hit.triangle, hit.bary, d);
         out.found = true;
+        out.t = distance(p, origin);
         return out;
     }
     out.radiance = rtFarField(o, d, n, tanHalf, kansei_rt_exit(o, d));

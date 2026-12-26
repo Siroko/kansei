@@ -498,6 +498,8 @@ fn the_history_follows_the_gas() {
     let (got, want) = (centroid_column(&img, &background, s.w, rows.clone()), centroid_column(&want, &background, s.w, rows));
     eprintln!("the blob's centroid column: with history {got}, without {want}");
     assert!((got - want).abs() < 1.0, "the history lags: {got} vs {want}");
+    // by the gas's own velocity: the renderer may skip its velocity pass
+    assert!(!kansei_core::postprocessing::PostProcessingEffect::reads_velocity(&with));
 }
 
 #[test]

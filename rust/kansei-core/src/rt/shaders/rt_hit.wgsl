@@ -65,6 +65,12 @@ fn kansei_rt_surface(id: u32) -> u32 {
     return bitcast<u32>(kansei_rt_triangles[id * 4u].w);
 }
 
+// The share of the light triangle `id` scatters that leaves on its far side
+// (RtSurface::with_translucency: 0 opaque).
+fn kansei_rt_translucency(id: u32) -> f32 {
+    return f32((kansei_rt_surface(id) >> KANSEI_RT_TRANSLUCENCY_SHIFT) & 15u) / 15.0;
+}
+
 fn kansei_rt_albedo(id: u32) -> vec3f {
     return unpack4x8unorm(bitcast<u32>(kansei_rt_triangles[id * 4u + 1u].w)).rgb;
 }

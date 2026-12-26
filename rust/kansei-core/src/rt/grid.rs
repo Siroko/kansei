@@ -400,6 +400,10 @@ pub struct RtSurface {
     /// surface pass through the copy within `RT_APPROXIMATE_SKIN` of where they leave it, so the
     /// copy lying a little above or below doesn't bend them twice.
     pub approximate: bool,
+    /// A lamp (a bulb, a glow tube) whose light `RtLocalLightsEffect` adds: `RtDiffuseGiEffect`'s
+    /// rays leave out what it emits, which would count it twice and, small and bright, is what they
+    /// are noisiest at. Reflections and glass still show it.
+    pub lamp: bool,
     /// A layer of the albedo texture array the reflections' hits read by uv
     /// (`RtReflectionsEffect::set_albedo_texture`), times `albedo`: a textured surface in a
     /// mirror. Needs the triangles' uvs (not `smooth_normals`).
@@ -418,23 +422,35 @@ pub struct RtSurface {
     /// polished floor seen in a mirror or through glass reflects the sky at grazing angles, as it
     /// does on screen.
     pub specular: f32,
+    /// A thin sheet that lets light through (paper, a leaf, a ribbon of coloured glass): the share
+    /// of the light it scatters that leaves on the far side (0 opaque, the default; 0.5 as much on
+    /// either; kept to a fifteenth). The hits `RtReflectionsEffect`'s reflections and glass light
+    /// themselves take the lights and the irradiance behind the sheet by it, and `1 - translucency`
+    /// of those in front.
+    pub translucency: f32,
 }
 
 impl RtSurface {
     pub fn new(albedo: [f32; 3]) -> Self {
-        Self { albedo, alpha_layer: None, smooth_normals: false, glass: false, albedo_layer: None, self_lit: false, approximate: false, record_albedo: None, record_emission: None, specular: 0.0 }
+        Self { albedo, alpha_layer: None, smooth_normals: false, glass: false, albedo_layer: None, self_lit: false, approximate: false, lamp: false, record_albedo: None, record_emission: None, specular: 0.0, translucency: 0.0 }
     }
 
     /// The surface of a glass object (the triangles `RtReflectionsEffect` refracts through, with
     /// smooth normals) whose material is `StandardLitOptions::glass`: `tint` its albedo, for the
     /// rays that pass through it.
     pub fn glass(tint: [f32; 3]) -> Self {
-        Self { albedo: tint, alpha_layer: None, smooth_normals: true, glass: true, albedo_layer: None, self_lit: false, approximate: false, record_albedo: None, record_emission: None, specular: 0.0 }
+        Self { albedo: tint, alpha_layer: None, smooth_normals: true, glass: true, albedo_layer: None, self_lit: false, approximate: false, lamp: false, record_albedo: None, record_emission: None, specular: 0.0, translucency: 0.0 }
     }
 
     /// See `approximate`.
     pub fn with_approximate(mut self) -> Self {
         self.approximate = true;
+        self
+    }
+
+    /// See `lamp`.
+    pub fn with_lamp(mut self) -> Self {
+        self.lamp = true;
         self
     }
 
@@ -447,6 +463,12 @@ impl RtSurface {
     /// See `specular`.
     pub fn with_specular(mut self, f0: f32) -> Self {
         self.specular = f0.clamp(0.0, 1.0);
+        self
+    }
+
+    /// See `translucency`.
+    pub fn with_translucency(mut self, share: f32) -> Self {
+        self.translucency = share.clamp(0.0, 1.0);
         self
     }
 
@@ -482,7 +504,9 @@ impl RtSurface {
             | if self.glass { 8 } else { 0 }
             | if self.self_lit { 32 } else { 0 }
             | if self.approximate { 64 } else { 0 }
+            | if self.lamp { 128 } else { 0 }
             | self.albedo_layer.filter(|_| !self.smooth_normals).map_or(0, |layer| 16 | (layer as u32) << 16)
+            | ((self.translucency.clamp(0.0, 1.0) * 15.0).round() as u32) << 24
     }
 
     pub(crate) fn albedo_word(&self) -> u32 {
@@ -1260,8 +1284,9 @@ impl RtGrid {
         self.gather_sources(device, queue, encoder, &sources);
     }
 
-    /// `gather` for the crate's sources: each source's dispatch sized on the GPU from its count
-    /// (`prepare`), then the gathers, dispatched indirectly.
+    /// `gather` for the crate's sources: a mesh placed a known number of times dispatched as it is;
+    /// the others' dispatches sized on the GPU from their counts (`prepare`) first, then dispatched
+    /// indirectly.
     pub(crate) fn gather_sources(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, sources: &[GatherSource]) {
         let Some((k, false)) = self.building else { panic!("RtGrid::gather once a build, between begin and finish") };
         self.building = Some((k, true));
@@ -1359,17 +1384,23 @@ impl RtGrid {
         }
         let gather = &layer.bind_groups.as_ref().unwrap().2;
         let mut pass = timed_pass(encoder, if k == STATIC { "Rt/Gather" } else { "Rt/GatherMoving" });
-        pass.set_pipeline(&self.gather_prepare);
-        pass.set_bind_group(0, layer.gather_dispatch_group.as_ref().unwrap(), &[]);
-        for (slot, key) in keys.iter().enumerate() {
-            pass.set_bind_group(1, &layer.source_groups[key], &[(slot as u64 * SOURCE_STRIDE) as u32]);
-            pass.dispatch_workgroups(1, 1, 1);
+        let known: Vec<Option<[u32; 3]>> = sources.iter().map(known_dispatch).collect();
+        if known.iter().any(Option::is_none) {
+            pass.set_pipeline(&self.gather_prepare);
+            pass.set_bind_group(0, layer.gather_dispatch_group.as_ref().unwrap(), &[]);
+            for (slot, key) in keys.iter().enumerate().filter(|(slot, _)| known[*slot].is_none()) {
+                pass.set_bind_group(1, &layer.source_groups[key], &[(slot as u64 * SOURCE_STRIDE) as u32]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
         }
         pass.set_bind_group(0, gather, &[]);
         for (slot, (key, pipeline)) in keys.iter().zip(&pipelines).enumerate() {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(1, &layer.source_groups[key], &[(slot as u64 * SOURCE_STRIDE) as u32]);
-            pass.dispatch_workgroups_indirect(&layer.gather_dispatch, slot as u64 * 16);
+            match known[slot] {
+                Some([x, y, z]) => pass.dispatch_workgroups(x, y, z),
+                None => pass.dispatch_workgroups_indirect(&layer.gather_dispatch, slot as u64 * 16),
+            }
         }
     }
 
@@ -1566,6 +1597,15 @@ fn source_key(s: &GatherSource) -> SourceKey {
 /// A bind group entry for the whole of `buffer`.
 fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() }
+}
+
+/// The workgroups `rt_gather.wgsl`'s `prepare` gives a source whose count the CPU knows (64 triangles
+/// each, a row a record, 65535 rows a layer); `None` where only the GPU knows it.
+fn known_dispatch(s: &GatherSource) -> Option<[u32; 3]> {
+    match (&s.mesh, &s.count) {
+        (GatherMesh::Mesh { triangles, .. }, GatherCount::Fixed(n)) => Some([if *n > 0 { triangles.div_ceil(64) } else { 0 }, (*n).min(65535), n.div_ceil(65535)]),
+        _ => None,
+    }
 }
 
 /// A compute pass timed by the profiler as `label`.

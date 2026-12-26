@@ -1294,6 +1294,12 @@ impl PostProcessingEffect for VolumetricFogEffect {
         self.gpu = None;
     }
 
+    // never binds the GBuffer's velocity: a chain of such effects skips the velocity pass
+    // (the smoke's history neither: it follows the gas's own velocity grids and the last frame's camera)
+    fn reads_velocity(&self) -> bool {
+        false
+    }
+
     fn as_any(&self) -> &dyn std::any::Any { self }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
 }

@@ -132,7 +132,21 @@ fn directLight(p: vec3f, ng: vec3f, n: vec3f, px: vec2u, dim: u32, cost: ptr<fun
         }
         e += s.illuminance * ndl * vis;
     }
+    // one of the small lamps (RtLamps), drawn by its light here, over the chance it had
+    let lamp = kansei_rt_lamps_draw(p, n, giHash(px.x, px.y, gp.frame * 23u + dim + 3u));
+    if (any(lamp.light > vec3f(0.0)) && dot(ng, lamp.to) > 0.0) {
+        var vis = 1.0;
+        if (lamp.reach > 1e-3) {
+            vis = shadowRay(o, lamp.to, lamp.reach, false, cost);
+        }
+        e += lamp.light * vis;
+    }
     return e;
+}
+
+// The light triangle `id` emits, but a lamp's (RtSurface::with_lamp), whose light is added elsewhere.
+fn giEmission(id: u32) -> vec3f {
+    return select(kansei_rt_emission(id), vec3f(0.0), (kansei_rt_surface(id) & KANSEI_RT_LAMP) != 0u);
 }
 
 // The light leaving a hit (a Lambertian surface of the triangle's albedo) toward the ray: the
@@ -144,7 +158,7 @@ fn directLight(p: vec3f, ng: vec3f, n: vec3f, px: vec2u, dim: u32, cost: ptr<fun
 // (RtSurface::with_smooth_normals), offset along its geometric normal ng.
 fn shadeHit(p: vec3f, ng: vec3f, triangle: u32, bary: vec2f, px: vec2u, cost: ptr<function, u32>) -> vec3f {
     if ((gp.flags & RT_GI_HIT_DIRECT) == 0u) {
-        return srcHitRadiance(p, ng) + kansei_rt_emission(triangle);
+        return srcHitRadiance(p, ng) + giEmission(triangle);
     }
     let n = kansei_rt_shading_normal(triangle, bary, ng);
     let albedo = kansei_rt_albedo(triangle);
@@ -157,7 +171,7 @@ fn shadeHit(p: vec3f, ng: vec3f, triangle: u32, bary: vec2f, px: vec2u, cost: pt
         let c = srcSurfaceCone(p, d, n, gp.hitConeTan, 1.5 * size, gp.maxDistance, gp.hitConeSteps);
         indirect = c.rgb + c.a * skyLight(d);
     }
-    return albedo / RT_GI_PI * e + albedo * indirect + kansei_rt_emission(triangle);
+    return albedo / RT_GI_PI * e + albedo * indirect + giEmission(triangle);
 }
 
 // Past the grid's box (or with the grid off): a voxel cone from where the ray left it, the sky
@@ -200,7 +214,7 @@ fn tracePath(origin: vec3f, n0: vec3f, px: vec2u, cost: ptr<function, u32>, foun
         let ng = h.normal;
         let nh = kansei_rt_shading_normal(h.triangle, h.bary, ng);
         let albedo = kansei_rt_albedo(h.triangle);
-        radiance += throughput * (albedo / RT_GI_PI * directLight(p, ng, nh, px, 8u + 4u * b, cost) + kansei_rt_emission(h.triangle));
+        radiance += throughput * (albedo / RT_GI_PI * directLight(p, ng, nh, px, 8u + 4u * b, cost) + giEmission(h.triangle));
         // cosine sampling: the BRDF times the cosine over the pdf is the albedo
         throughput *= albedo;
         if (b >= 1u) {

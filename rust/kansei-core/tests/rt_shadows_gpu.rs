@@ -7,8 +7,9 @@
 //! rays and the screen-space contact rays pass through it. Through the grid's cells and, where the adapter has ray queries,
 //! through hardware ray queries (`RtBackend::Hardware`). A box moving over the floor (`dynamic`,
 //! in the grid's moving layer) casts, frame after frame, through the denoiser, the shadow it casts
-//! from the static layer rebuilt every frame (`SceneRtGrid::set_moving_layer(false)`). Skipped
-//! (passes) when no adapter is available.
+//! from the static layer rebuilt every frame (`SceneRtGrid::set_moving_layer(false)`). Under a wide
+//! sun, `RtShadowsEffect::moving_rays` brings a moving shadow and a wide penumbra at rest closer to
+//! what they converge to, and leans neither. Skipped (passes) when no adapter is available.
 
 use glam::{Vec3 as GVec3, Vec4Swizzles};
 use kansei_core::cameras::Camera;
@@ -395,4 +396,146 @@ fn a_moving_box_casts_the_same_shadow_from_the_grid_moving_layer() {
 #[test]
 fn a_moving_box_casts_the_same_shadow_through_hardware_ray_queries() {
     a_moving_box_casts_the_same_shadow_from_the_moving_layer(RtBackend::Hardware);
+}
+
+/// The visibility of a wide sun over a floor under a box that comes to its place in the last of
+/// `frames` frames (`moves`) or stands there all along, with what `set` does to the effect; or
+/// (`all`) its mean over the frames.
+fn wide_sun(moves: bool, frames: usize, all: bool, set: impl Fn(&mut RtShadowsEffect)) -> Option<Vec<f32>> {
+    under_a_box(GVec3::new(0.3, 0.5, 0.3), if moves { 0.01 } else { 0.0 }, frames, all, set)
+}
+
+/// `wide_sun` under a box of `size` that comes `step` metres a frame (0: it stands there).
+fn under_a_box(size: GVec3, step: f32, frames: usize, all: bool, set: impl Fn(&mut RtShadowsEffect)) -> Option<Vec<f32>> {
+    under_a_box_at(size, step != 0.0, |left| 0.3 - step * left as f32, frames, all, set)
+}
+
+/// `under_a_box`, the box at `x(frames left)`.
+fn under_a_box_at(size: GVec3, moves: bool, x: impl Fn(usize) -> f32, frames: usize, all: bool, set: impl Fn(&mut RtShadowsEffect)) -> Option<Vec<f32>> {
+    let mut renderer = renderer()?;
+    renderer.enable_rt_grid(SceneRtGridOptions { grid: RtGridOptions { dims: [64, 32, 64], cell: 4.0 / 64.0, fixed_origin: Some(glam::Vec3::new(-2.0, -0.5, -2.0)), ..Default::default() }, ..Default::default() });
+    let mut scene = Scene::new();
+    let mut floor = Renderable::new(BoxGeometry::new(4.0, 0.2, 4.0), material()).with_rt(RtSurface::new([ALBEDO; 3]));
+    floor.object.set_position(0.0, -0.1, 0.0);
+    scene.add(SceneNode::Renderable(floor));
+    let mut mover = Renderable::new(BoxGeometry::new(size.x, size.y, size.z), material()).with_rt(RtSurface::new([ALBEDO; 3]));
+    mover.dynamic = moves;
+    let mover = scene.add(SceneNode::Renderable(mover));
+    scene.add(SceneNode::Light(Light::Directional(DirectionalLight::new(Vec3::new(SUN_DIR.x, SUN_DIR.y, SUN_DIR.z), Vec3::new(1.0, 1.0, 1.0), SUN))));
+    let gbuffer = GBuffer::new(renderer.device(), W, H, 1);
+    let mut camera = camera();
+    let output = renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let output_view = output.create_view(&Default::default());
+    let mut effect = RtShadowsEffect::new(renderer.rt_grid().unwrap().handle());
+    effect.view = RtShadowsView::Visibility;
+    effect.sun_angle = 0.06;
+    effect.contact_length = 0.0;
+    set(&mut effect);
+    effect.update_lights(scene.lights());
+    let mut sum = vec![0.0; (W * H) as usize];
+    for f in 0..frames {
+        let r = scene.get_renderable_mut(mover).unwrap();
+        r.object.set_position(x(frames - 1 - f), 0.7, -0.5);
+        renderer.render_scene_offscreen(&mut scene, &mut camera, &gbuffer);
+        let mut encoder = renderer.device().create_command_encoder(&Default::default());
+        effect.render(renderer.device(), renderer.queue(), &mut encoder, &gbuffer, &gbuffer.color_view, &gbuffer.depth_view, &output_view, &camera, W, H);
+        renderer.queue().submit(Some(encoder.finish()));
+        if all {
+            sum.iter_mut().zip(read_rgba16(&renderer, &output)).for_each(|(s, c)| *s += c[0] / frames as f32);
+        }
+    }
+    Some(if all { sum } else { read_rgba16(&renderer, &output).iter().map(|c| c[0]).collect() })
+}
+
+#[test]
+fn more_rays_where_shadows_change_leave_less_grain_and_no_lean() {
+    // the plain rays' own mean: no history, no filter, one ray
+    let Some(settled) = wide_sun(false, 400, true, |e| (e.temporal_alpha, e.iterations) = (1.0, 0)) else { return eprintln!("no GPU adapter: skipping") };
+    let inside = |i: usize| i >= W as usize && i + (W as usize) < settled.len() && !(i % W as usize).is_multiple_of(W as usize - 1);
+    let penumbra: Vec<usize> = (0..settled.len()).filter(|&i| settled[i] > 0.05 && settled[i] < 0.95 && inside(i)).collect();
+    assert!(penumbra.len() > 300, "a wide penumbra ({} pixels)", penumbra.len());
+    let mean = |f: &dyn Fn(usize) -> f32| penumbra.iter().map(|&i| f(i)).sum::<f32>() / penumbra.len() as f32;
+    let w = W as usize;
+    let measure = |image: &[f32]| {
+        let d = |i: usize| image[i] - settled[i];
+        // what is left beside its neighbours' mean, and all of it: the lag and the lean too
+        let grain = mean(&|i| (d(i) - 0.25 * (d(i - 1) + d(i + 1) + d(i - w) + d(i + w))).powi(2)).sqrt();
+        (grain, mean(&|i| d(i) * d(i)).sqrt(), mean(&d))
+    };
+    let runs = [("moving", true, 30, (1.0, 0.7)), ("at rest", false, 60, (0.5, 0.5))].map(|(what, moves, frames, most)| {
+        let one = measure(&wide_sun(moves, frames, false, |_| {}).unwrap());
+        let four = measure(&wide_sun(moves, frames, false, |e| (e.moving_rays, e.iterations) = (4, 3)).unwrap());
+        eprintln!("{what}: grain, distance and lean from the settled penumbra {one:.4?} with one ray, {four:.4?} with four where it changes");
+        (what, most, one, four)
+    });
+    for (what, most, one, four) in runs {
+        assert!(four.0 < most.0 * one.0, "{what}: less grain");
+        assert!(four.1 < most.1 * one.1, "{what}: closer to it");
+        assert!(four.2.abs() < one.2.abs().max(0.01), "{what}: no lean");
+    }
+}
+
+/// A shadow a few texels across that moves a texel and more a frame, under a narrow sun, is as dark as
+/// the same one standing: the history of the light that was there leaves none of it inside.
+#[test]
+fn a_small_moving_shadow_is_as_dark_as_a_standing_one() {
+    let size = GVec3::new(0.22, 0.05, 0.5);
+    let narrow = |e: &mut RtShadowsEffect| (e.sun_angle, e.half_resolution, e.moving_rays, e.iterations) = (0.00465, false, 2, 3);
+    let Some(standing) = under_a_box(size, 0.0, 60, false, narrow) else { return eprintln!("no GPU adapter: skipping") };
+    let moving = under_a_box(size, 0.03, 30, false, narrow).unwrap();
+    // the floor without its shadow, to know it from the background and the box
+    let bare = under_a_box(GVec3::splat(1e-3), 0.0, 4, false, narrow).unwrap();
+    // the shadow's pixels two and more from its edge, and the light's
+    let (w, h) = (W as usize, H as usize);
+    let whole = |dark: bool| -> Vec<usize> {
+        let is = |i: usize| bare[i] > 0.98 && if dark { standing[i] < 0.02 } else { standing[i] > 0.98 };
+        (0..standing.len()).filter(|&i| (2..w - 2).contains(&(i % w)) && (2..h - 2).contains(&(i / w)) && (0..25).all(|k| is(i + (k / 5) * w + k % 5 - 2 * w - 2))).collect()
+    };
+    let mean = |at: &[usize]| at.iter().map(|&i| moving[i]).sum::<f32>() / at.len() as f32;
+    let (dark, light) = (whole(true), whole(false));
+    let (d, l) = (mean(&dark), mean(&light));
+    eprintln!("moving: {d:.3} of the light inside the shadow ({} pixels), {l:.3} outside", dark.len());
+    assert!((40..2000).contains(&dark.len()), "a small shadow ({} pixels inside)", dark.len());
+    assert!(d < 0.03, "it stays dark while it moves ({d})");
+    assert!(l > 0.99, "and the floor beside it light ({l})");
+}
+
+/// Where the light has settled the rays are left out most frames (`settled_frames`): the picture of a
+/// still scene and of a moving shadow stays, and a shadow that appears where nothing announced it is
+/// whole when the last block's turn has come.
+#[test]
+fn settled_light_keeps_its_picture_without_its_rays() {
+    let with = |settled: u32| move |e: &mut RtShadowsEffect| (e.half_resolution, e.iterations, e.moving_rays, e.settled_frames) = (false, 3, 4, settled);
+    let size = GVec3::new(0.3, 0.5, 0.3);
+    let Some(still) = under_a_box(size, 0.0, 60, false, with(1)) else { return eprintln!("no GPU adapter: skipping") };
+    let off = |a: &[f32], b: &[f32]| (a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f32>() / a.len() as f32, a.iter().zip(b).filter(|(a, b)| (**a - **b).abs() > 0.15).count());
+    let (mean, far) = off(&still, &under_a_box(size, 0.0, 60, false, with(4)).unwrap());
+    eprintln!("still: {mean:.5} off on average, {far} pixels by more than 0.15");
+    assert!(mean < 0.002 && far < 20, "a still shadow is the same ({mean}, {far})");
+    let (mean, far) = off(&under_a_box(size, 0.02, 40, false, with(1)).unwrap(), &under_a_box(size, 0.02, 40, false, with(4)).unwrap());
+    eprintln!("moving: {mean:.5} off on average, {far} pixels by more than 0.15");
+    assert!(mean < 0.004 && far < 60, "and a moving one ({mean}, {far})");
+
+    // a box that jumps, `since` frames after: how much of its new shadow is there
+    let dark: Vec<usize> = (0..still.len()).filter(|&i| still[i] < 0.02).collect();
+    let bare = under_a_box(GVec3::splat(1e-3), 0.0, 4, false, with(1)).unwrap();
+    let dark: Vec<usize> = dark.into_iter().filter(|&i| bare[i] > 0.98).collect();
+    let there = |settled: u32, since: usize| {
+        let v = under_a_box_at(size, true, |left| if left < since { 0.3 } else { -1.2 }, 40, false, with(settled)).unwrap();
+        dark.iter().filter(|&&i| v[i] < 0.5).count() as f32 / dark.len() as f32
+    };
+    let (every, first, last) = (there(1, 1), there(4, 1), there(4, 5));
+    eprintln!("a shadow that jumps ({} pixels): {every:.2} of it at once with every ray, {first:.2} with a quarter, {last:.2} four frames later", dark.len());
+    assert!(dark.len() > 100 && every > 0.95, "every ray shows it at once ({every})");
+    assert!(first < 0.8, "with a quarter some blocks had no rays that frame ({first})");
+    assert!(last > 0.98, "and it is whole once each had its turn ({last})");
 }

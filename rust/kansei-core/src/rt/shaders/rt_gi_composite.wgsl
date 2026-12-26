@@ -74,7 +74,8 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
         }
         s = select(fallback, s / max(wsum, 1e-6), wsum > 1e-4);
     }
-    let albedo = textureLoad(albedoTex, px, 0).rgb;
+    // (a metal's, kansei_gbuffer_out_metal, less its share of metal)
+    let albedo = textureLoad(albedoTex, px, 0).rgb * (1.0 - saturate(-raw.w));
     let indirect = albedo * s.rgb * gp.intensity;
     var base = color.rgb;
     if ((gp.flags & RT_GI_HAS_SKY) != 0u) {

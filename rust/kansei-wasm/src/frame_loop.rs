@@ -16,6 +16,12 @@ use crate::Canvas;
 pub struct Frame {
     /// Seconds since [`run`] started.
     pub time: f64,
+    /// When the display's refresh this frame is drawn for began, in [`Frame::time`]'s seconds:
+    /// `requestAnimationFrame`'s own timestamp. The browser calls some frames late (the frames
+    /// before still on the GPU), so `time` wanders by milliseconds from one to the next, where this
+    /// goes by whole refreshes: what a `kansei_core::pacing::FramePacer` needs. `time` where the
+    /// browser gives none.
+    pub refresh: f64,
     /// Seconds since the previous rendered frame (0 on the first), refreshes skipped between
     /// them included: advance animation by it and a skipped refresh loses no time.
     pub dt: f32,
@@ -81,7 +87,7 @@ pub fn run(canvas: &Canvas, frame: impl FnMut(&Frame) + 'static) {
 /// [`run`], with options.
 ///
 /// With a `kansei_core::pacing::FramePacer` the two compose: the pacer is asked on rendered
-/// frames only (pass it [`Frame::time`] in ms), and sees a refresh the cap skipped as one the
+/// frames only (pass it [`Frame::refresh`] in ms), and sees a refresh the cap skipped as one the
 /// browser called late, as Chrome does while frames are on the GPU; it slows to a cadence the
 /// GPU keeps up with, where the cap seldom skips. At the default cap of two that is what the
 /// pacer already expects of the browser. At one the cap also skips refreshes the pacer would
@@ -97,9 +103,9 @@ pub fn run_with(canvas: &Canvas, options: RunOptions, mut frame: impl FnMut(&Fra
     let mut index = 0u64;
     let mut skipped = 0u32;
     let mut gate: Option<FramesInFlight> = None;
-    let next: Rc<RefCell<Option<Closure<dyn FnMut()>>>> = Rc::new(RefCell::new(None));
+    let next: Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>> = Rc::new(RefCell::new(None));
     let first = next.clone();
-    *first.borrow_mut() = Some(Closure::new(move || {
+    *first.borrow_mut() = Some(Closure::new(move |stamp: f64| {
         if gate.is_none() && cap > 0 {
             gate = canvas.gpu().map(|(device, queue)| FramesInFlight::new(&device, &queue, cap));
         }
@@ -113,6 +119,8 @@ pub fn run_with(canvas: &Canvas, options: RunOptions, mut frame: impl FnMut(&Fra
         let timed = crate::perf::frame_begin();
         frame(&Frame {
             time: now - start,
+            // (NaN from a worker whose frames the page posts)
+            refresh: if stamp.is_finite() { stamp / 1000.0 - start } else { now - start },
             dt: if index == 0 { 0.0 } else { (now - last) as f32 },
             index,
             skipped,
@@ -133,7 +141,7 @@ pub fn run_with(canvas: &Canvas, options: RunOptions, mut frame: impl FnMut(&Fra
 
 /// The page's `requestAnimationFrame`, or in a worker the worker's (see `js/worker.js`
 /// `requestFrame`: where a browser has none, the page's frames are posted to the worker).
-fn request_animation_frame(callback: &Closure<dyn FnMut()>) {
+fn request_animation_frame(callback: &Closure<dyn FnMut(f64)>) {
     match web_sys::window() {
         Some(window) => {
             window.request_animation_frame(callback.as_ref().unchecked_ref()).expect("requestAnimationFrame failed");
