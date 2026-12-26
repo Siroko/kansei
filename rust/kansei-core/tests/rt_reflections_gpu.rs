@@ -230,6 +230,85 @@ fn a_mirror_floor_reflects_the_box_where_its_rays_hit_it() {
     assert!(smeared > 0, "the voxel cone blurs the box past its edges");
 }
 
+/// A mirror floor shows, under a box that floats, the part of the wall behind that the box hides from the
+/// camera. The wall is white on the screen and dark in the voxels: the hidden part is lit by the screen
+/// beside it as far as `hidden_reach`, and by its own light (none here) with none.
+#[test]
+fn what_hides_from_the_camera_is_lit_from_beside_as_far_as_told() {
+    let Some(mut renderer) = renderer() else { return eprintln!("no GPU adapter: skipping") };
+    renderer.enable_voxel_gi(SceneVoxelGiOptions { quality: VoxelGiQuality::Medium, bounds_min: [-2.0, -0.5, -2.0], bounds_max: [2.0, 1.5, 2.0], ..Default::default() });
+    renderer.enable_rt_grid(SceneRtGridOptions { grid: RtGridOptions { dims: [64, 32, 64], cell: 4.0 / 64.0, fixed_origin: Some(glam::Vec3::new(-2.0, -0.5, -2.0)), ..Default::default() }, ..Default::default() });
+    let mut scene = Scene::new();
+    const WALL: f32 = -1.5;
+    // (as large as the other tests' box, higher and nearer)
+    const BOX: GVec3 = GVec3::new(0.0, 0.8, -0.4);
+    let hits = |o: GVec3, d: GVec3, grow: f32| hits_box(o - BOX + BOX_CENTRE, d, grow);
+    for (size, at, color, f0) in [([6.0, 0.2, 6.0], [0.0, -0.1, 0.0], [0.02; 3], 1.0), ([3.8, 1.4, 0.2], [0.0, 0.7, WALL - 0.1], [1.0; 3], 0.0), ([2.0 * BOX_HALF; 3], BOX.to_array(), [0.02; 3], 0.0)] {
+        let mut thing = Renderable::new(BoxGeometry::new(size[0], size[1], size[2]), material(color, f0)).with_rt(RtSurface::new(color));
+        thing.object.set_position(at[0], at[1], at[2]);
+        scene.add(SceneNode::Renderable(thing));
+    }
+    // the floor's pixels that reflect the wall, well clear of the box: whether the camera sees it there
+    let eye = GVec3::new(0.0, 1.6, 3.0);
+    let inv = (camera().projection_matrix.to_glam() * camera().view_matrix.to_glam()).inverse();
+    let reflected: Vec<Option<bool>> = (0..W * H)
+        .map(|i| {
+            let ndc = glam::Vec4::new(((i % W) as f32 + 0.5) / W as f32 * 2.0 - 1.0, 1.0 - ((i / W) as f32 + 0.5) / H as f32 * 2.0, 1.0, 1.0);
+            let far = inv * ndc;
+            let d = (far.xyz() / far.w - eye).normalize();
+            let p = eye - d * (eye.y / d.y);
+            let q = p + GVec3::new(d.x, -d.y, d.z) * ((WALL - p.z) / d.z);
+            let clear = d.y < 0.0 && p.z > WALL + 0.05 && p.z < 1.5 && hits(eye, d, 0.03).is_none() && hits(p, GVec3::new(d.x, -d.y, d.z), 0.03).is_none() && q.y < 1.3 && q.x.abs() < 1.5;
+            let see = (q - eye).normalize();
+            match (hits(eye, see, -0.05), hits(eye, see, 0.05)) {
+                _ if !clear => None,
+                (Some(_), _) => Some(false),
+                (None, None) => Some(true),
+                _ => None,
+            }
+        })
+        .collect();
+    let gbuffer = GBuffer::new(renderer.device(), W, H, 1);
+    let mut camera = camera();
+    let output = renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let output_view = output.create_view(&Default::default());
+    let mut effect = RtReflectionsEffect::with_volume(renderer.voxel_gi().unwrap().volume(), renderer.rt_grid().unwrap().handle(), RtReflectionsOptions { max_distance: 10.0, ..Default::default() });
+    effect.screen_hits = true;
+    effect.view = RtReflectionsView::Mirror;
+    // the share of the pixels reflecting the wall that are white: where the camera sees it, where it doesn't
+    let mut white = |reach: f32| {
+        effect.hidden_reach = reach;
+        effect.reset_history();
+        for _ in 0..12 {
+            renderer.render_scene_offscreen(&mut scene, &mut camera, &gbuffer);
+            let mut encoder = renderer.device().create_command_encoder(&Default::default());
+            effect.render(renderer.device(), renderer.queue(), &mut encoder, &gbuffer, &gbuffer.color_view, &gbuffer.depth_view, &output_view, &camera, W, H);
+            renderer.queue().submit(Some(encoder.finish()));
+        }
+        let image = read_rgba16(&renderer, &output);
+        [true, false].map(|seen| {
+            let c: Vec<bool> = reflected.iter().zip(&image).filter(|(r, _)| **r == Some(seen)).map(|(_, c)| c[0] > 0.5).collect();
+            (c.iter().filter(|w| **w).count() as f32 / c.len() as f32, c.len())
+        })
+    };
+    let ([(seen, n), (far, hidden)], [(seen_none, _), (none, _)], [_, (near, _)]) = (white(1.0), white(0.0), white(0.05));
+    eprintln!("{n} floor pixels reflect the wall the camera sees, {hidden} the wall it doesn't; white: {seen:.2} and {far:.2} with a reach of 1 m, {seen_none:.2} and {none:.2} with none, {near:.2} of the hidden with 5 cm");
+    assert!(n > 100 && hidden > 30, "the view frames both ({n}, {hidden})");
+    assert!(seen > 0.98 && seen_none > 0.98, "what the camera sees is as it sees it ({seen}, {seen_none})");
+    assert!(far > 0.9, "lit from beside ({far})");
+    assert!(none < 0.02, "by its own light ({none})");
+    assert!(near < 0.5 * far, "from no further than told ({near}, {far})");
+}
+
 /// The sky in the mirror: a gradient handed over as an environment (`set_environment` with a
 /// `GradientEnvironment`) reflects exactly as through `set_sky_lighting`, and an HDR
 /// environment's cubemap reflects its small bright light sharp where its SH alone blurs it away.

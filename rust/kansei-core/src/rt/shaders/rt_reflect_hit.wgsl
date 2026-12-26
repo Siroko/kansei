@@ -201,7 +201,7 @@ fn rtScreenRadianceAt(p: vec3f, n: vec3f, search: bool) -> vec4f {
     let px = vec2u(uv * rp.fullSize);
     let tolerance = max(1.5 * kansei_rt_grid.cell, 0.01 * distance(eye, p));
     let direct = rtScreenAt(px, p, n, tolerance);
-    if (direct.a > 0.5 || !search) {
+    if (direct.a > 0.5 || !search || rp.beside <= 0.0) {
         return direct;
     }
     // hidden by something nearer? then the same surface a few pixels either side
@@ -216,13 +216,13 @@ fn rtScreenRadianceAt(p: vec3f, n: vec3f, search: bool) -> vec4f {
         for (var side = 0; side < 4; side++) {
             let o = select(vec2i(select(-d, d, side == 1), 0), vec2i(0, select(-d, d, side == 3)), side >= 2);
             let q = vec2u(clamp(vec2i(px) + o, vec2i(0), last));
-            // its own point need only lie on p's plane, near p
+            // its own point need only lie on p's plane, near p (rp.beside)
             let dq = textureLoad(depthTex, q, 0);
             if (dq >= 1.0) {
                 continue;
             }
             let seen = rtWorldPos((vec2f(q) + 0.5) / rp.fullSize, dq);
-            if (abs(dot(seen - p, n)) > tolerance || distance(seen, p) > 1.0) {
+            if (abs(dot(seen - p, n)) > tolerance || distance(seen, p) > rp.beside) {
                 continue;
             }
             let s = rtScreenAt(q, seen, n, tolerance);
