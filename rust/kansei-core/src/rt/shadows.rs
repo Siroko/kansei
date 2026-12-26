@@ -40,7 +40,7 @@ pub(crate) fn trace_layout_entries(backend: RtBackend) -> [Vec<wgpu::BindGroupLa
     let depth = wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: d2, multisampled: false };
     let storage = |format| wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format, view_dimension: d2 };
     let (f16, f32x4) = (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba32Float);
-    let trace = vec![entry(0, uniform), entry(1, storage_ro), entry(2, depth), entry(3, tex), entry(4, tex), entry(5, storage(f16)), entry(6, storage(f16)), entry(7, storage(f32x4)), entry(8, tex)];
+    let trace = vec![entry(0, uniform), entry(1, storage_ro), entry(2, depth), entry(3, tex), entry(4, tex), entry(5, storage(f16)), entry(6, storage(f16)), entry(7, storage(f32x4)), entry(8, tex), entry(9, tex), entry(10, tex), entry(11, tex), entry(12, tex)];
     [trace, backend.layout_entries(0, compute).to_vec()]
 }
 
@@ -93,7 +93,8 @@ struct ParamsGpu {
     intensity: f32,
     max_history: f32,
     mirror: f32,
-    _pad: [f32; 3],
+    moving_rays: u32,
+    _pad: [f32; 2],
 }
 
 /// The WGSL `RtShadowLight`.
@@ -234,6 +235,13 @@ pub struct RtShadowsEffect {
     /// rays. A material whose surfaces are over it leaves its own lights' highlights out
     /// (`RtLocalLightsEffect::mirror_roughness` is the small lamps' same).
     pub mirror_roughness: f32,
+    /// Shadow rays a light (1-16) where what a texel sees is changing: its history is short, or one
+    /// a few texels away is (a moving caster's shadow passes, or the surface has just come into
+    /// view), and where a light was partly hidden (its penumbrae). One (the default) is what every
+    /// other texel takes, and leaves grain in shadows that move and in wide penumbrae. Over one, the
+    /// history follows a shadow that moved, and the wavelet smooths no more than the rays' own noise
+    /// (a third step, `iterations` 3, the short histories only).
+    pub moving_rays: u32,
     grid: RtGridHandle,
     lights: Vec<LightGpu>,
     rects: Vec<(usize, [f32; 2])>,
@@ -265,6 +273,7 @@ impl RtShadowsEffect {
             iterations: 2,
             intensity: 1.0,
             mirror_roughness: 0.0,
+            moving_rays: 1,
             grid,
             lights: Vec::new(),
             rects: Vec::new(),
@@ -468,7 +477,8 @@ impl PostProcessingEffect for RtShadowsEffect {
             intensity: self.intensity.max(0.0),
             max_history: self.max_history.max(1.0),
             mirror: self.mirror_roughness.max(0.0),
-            _pad: [0.0; 3],
+            moving_rays: self.moving_rays.clamp(1, 16),
+            _pad: [0.0; 2],
         };
         let gpu = self.gpu.as_mut().unwrap();
         for (k, buffer) in gpu.params.iter().enumerate() {
@@ -502,6 +512,10 @@ impl PostProcessingEffect for RtShadowsEffect {
                 b(6, tex(&t.raw[1])),
                 b(7, tex(&t.raw[2])),
                 b(8, tex(&gbuffer.albedo_view)),
+                b(9, tex(&gbuffer.velocity_view)),
+                b(10, tex(&t.history[prev][2])),
+                b(11, tex(&t.history[prev][0])),
+                b(12, tex(&t.history[prev][1])),
             ],
         });
         let temporal_group = self.bind_groups.get(device, &wgpu::BindGroupDescriptor {

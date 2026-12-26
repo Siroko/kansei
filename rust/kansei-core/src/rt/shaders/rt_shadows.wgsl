@@ -35,7 +35,7 @@ struct RtShadowParams {
     intensity    : f32,
     maxHistory   : f32,
     mirror       : f32,       // reflective surfaces rougher than this take their highlights here (0: none)
-    _pad0        : f32,
+    movingRays   : u32,       // rays a light where the history is short (1: one everywhere)
     _pad1        : f32,
     _pad2        : f32,
 }

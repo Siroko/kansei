@@ -7,8 +7,9 @@
 //! rays and the screen-space contact rays pass through it. Through the grid's cells and, where the adapter has ray queries,
 //! through hardware ray queries (`RtBackend::Hardware`). A box moving over the floor (`dynamic`,
 //! in the grid's moving layer) casts, frame after frame, through the denoiser, the shadow it casts
-//! from the static layer rebuilt every frame (`SceneRtGrid::set_moving_layer(false)`). Skipped
-//! (passes) when no adapter is available.
+//! from the static layer rebuilt every frame (`SceneRtGrid::set_moving_layer(false)`). Under a wide
+//! sun, `RtShadowsEffect::moving_rays` brings a moving shadow and a wide penumbra at rest closer to
+//! what they converge to, and leans neither. Skipped (passes) when no adapter is available.
 
 use glam::{Vec3 as GVec3, Vec4Swizzles};
 use kansei_core::cameras::Camera;
@@ -395,4 +396,81 @@ fn a_moving_box_casts_the_same_shadow_from_the_grid_moving_layer() {
 #[test]
 fn a_moving_box_casts_the_same_shadow_through_hardware_ray_queries() {
     a_moving_box_casts_the_same_shadow_from_the_moving_layer(RtBackend::Hardware);
+}
+
+/// The visibility of a wide sun over a floor under a box that comes to its place in the last of
+/// `frames` frames (`moves`) or stands there all along, with what `set` does to the effect; or
+/// (`all`) its mean over the frames.
+fn wide_sun(moves: bool, frames: usize, all: bool, set: impl Fn(&mut RtShadowsEffect)) -> Option<Vec<f32>> {
+    let mut renderer = renderer()?;
+    renderer.enable_rt_grid(SceneRtGridOptions { grid: RtGridOptions { dims: [64, 32, 64], cell: 4.0 / 64.0, fixed_origin: Some(glam::Vec3::new(-2.0, -0.5, -2.0)), ..Default::default() }, ..Default::default() });
+    let mut scene = Scene::new();
+    let mut floor = Renderable::new(BoxGeometry::new(4.0, 0.2, 4.0), material()).with_rt(RtSurface::new([ALBEDO; 3]));
+    floor.object.set_position(0.0, -0.1, 0.0);
+    scene.add(SceneNode::Renderable(floor));
+    let mut mover = Renderable::new(BoxGeometry::new(0.3, 0.5, 0.3), material()).with_rt(RtSurface::new([ALBEDO; 3]));
+    mover.dynamic = moves;
+    let mover = scene.add(SceneNode::Renderable(mover));
+    scene.add(SceneNode::Light(Light::Directional(DirectionalLight::new(Vec3::new(SUN_DIR.x, SUN_DIR.y, SUN_DIR.z), Vec3::new(1.0, 1.0, 1.0), SUN))));
+    let gbuffer = GBuffer::new(renderer.device(), W, H, 1);
+    let mut camera = camera();
+    let output = renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let output_view = output.create_view(&Default::default());
+    let mut effect = RtShadowsEffect::new(renderer.rt_grid().unwrap().handle());
+    effect.view = RtShadowsView::Visibility;
+    effect.sun_angle = 0.06;
+    effect.contact_length = 0.0;
+    set(&mut effect);
+    effect.update_lights(scene.lights());
+    let mut sum = vec![0.0; (W * H) as usize];
+    for f in 0..frames {
+        let left = if moves { (frames - 1 - f) as f32 } else { 0.0 };
+        let r = scene.get_renderable_mut(mover).unwrap();
+        r.object.set_position(0.3 - 0.01 * left, 0.7, -0.5);
+        renderer.render_scene_offscreen(&mut scene, &mut camera, &gbuffer);
+        let mut encoder = renderer.device().create_command_encoder(&Default::default());
+        effect.render(renderer.device(), renderer.queue(), &mut encoder, &gbuffer, &gbuffer.color_view, &gbuffer.depth_view, &output_view, &camera, W, H);
+        renderer.queue().submit(Some(encoder.finish()));
+        if all {
+            sum.iter_mut().zip(read_rgba16(&renderer, &output)).for_each(|(s, c)| *s += c[0] / frames as f32);
+        }
+    }
+    Some(if all { sum } else { read_rgba16(&renderer, &output).iter().map(|c| c[0]).collect() })
+}
+
+#[test]
+fn more_rays_where_shadows_change_leave_less_grain_and_no_lean() {
+    // the plain rays' own mean: no history, no filter, one ray
+    let Some(settled) = wide_sun(false, 400, true, |e| (e.temporal_alpha, e.iterations) = (1.0, 0)) else { return eprintln!("no GPU adapter: skipping") };
+    let inside = |i: usize| i >= W as usize && i + (W as usize) < settled.len() && !(i % W as usize).is_multiple_of(W as usize - 1);
+    let penumbra: Vec<usize> = (0..settled.len()).filter(|&i| settled[i] > 0.05 && settled[i] < 0.95 && inside(i)).collect();
+    assert!(penumbra.len() > 300, "a wide penumbra ({} pixels)", penumbra.len());
+    let mean = |f: &dyn Fn(usize) -> f32| penumbra.iter().map(|&i| f(i)).sum::<f32>() / penumbra.len() as f32;
+    let w = W as usize;
+    let measure = |image: &[f32]| {
+        let d = |i: usize| image[i] - settled[i];
+        // what is left beside its neighbours' mean, and all of it: the lag and the lean too
+        let grain = mean(&|i| (d(i) - 0.25 * (d(i - 1) + d(i + 1) + d(i - w) + d(i + w))).powi(2)).sqrt();
+        (grain, mean(&|i| d(i) * d(i)).sqrt(), mean(&d))
+    };
+    let runs = [("moving", true, 30, (1.0, 0.7)), ("at rest", false, 60, (0.5, 0.5))].map(|(what, moves, frames, most)| {
+        let one = measure(&wide_sun(moves, frames, false, |_| {}).unwrap());
+        let four = measure(&wide_sun(moves, frames, false, |e| (e.moving_rays, e.iterations) = (4, 3)).unwrap());
+        eprintln!("{what}: grain, distance and lean from the settled penumbra {one:.4?} with one ray, {four:.4?} with four where it changes");
+        (what, most, one, four)
+    });
+    for (what, most, one, four) in runs {
+        assert!(four.0 < most.0 * one.0, "{what}: less grain");
+        assert!(four.1 < most.1 * one.1, "{what}: closer to it");
+        assert!(four.2.abs() < one.2.abs().max(0.01), "{what}: no lean");
+    }
 }
