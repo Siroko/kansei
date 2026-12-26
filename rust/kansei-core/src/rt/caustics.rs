@@ -57,7 +57,8 @@ pub struct RtCausticsOptions {
     /// fit what its caustics and shadow cover.
     pub tile_texels: u32,
     /// Photons a light sends at a caster: this many per texel across its box (a side; 2: about
-    /// four a texel where the light lands unfocused), at most `photons` a side.
+    /// four a texel where the light lands unfocused), at most `photons` squared, as many more along
+    /// a low light's slant as fewer across it.
     pub photons_per_texel: f32,
     pub photons: u32,
     /// Frames a still tile accumulates (each with its own jitter, averaged), after which it sends
@@ -131,6 +132,8 @@ struct TaskGpu {
     layer: u32,
     /// TASK_ADD_ONLY
     flags: u32,
+    rows: u32,
+    _pad: [u32; 3],
 }
 
 /// `CausticTask::flags`: the light passing straight on is left as it is (`set_add_only`).
@@ -168,6 +171,38 @@ pub(crate) struct LookupGpu {
     tiles: [TileGpu; RT_CAUSTICS_MAX_CASTERS],
 }
 
+/// The WGSL `CompositeLight`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+struct CompositeLightGpu {
+    position: [f32; 3],
+    kind: u32,
+    direction: [f32; 3],
+    range: f32,
+    color: [f32; 3],
+    cos_outer: f32,
+    cos_inner: f32,
+    _pad: [f32; 3],
+}
+
+impl From<&CausticLight> for CompositeLightGpu {
+    fn from(light: &CausticLight) -> Self {
+        match *light {
+            CausticLight::Sun { direction, color } => Self { direction: direction.to_array(), color: color.to_array(), ..Default::default() },
+            CausticLight::Spot { position, direction, color, range, cone: (outer, inner), .. } => Self {
+                position: position.to_array(),
+                kind: 1,
+                direction: direction.to_array(),
+                range,
+                color: color.to_array(),
+                cos_outer: outer.cos(),
+                cos_inner: inner.cos(),
+                _pad: [0.0; 3],
+            },
+        }
+    }
+}
+
 /// The WGSL `CompositeParams`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -181,16 +216,18 @@ struct CompositeGpu {
     trace_size: [u32; 2],
     downscale: u32,
     weighted: u32,
+    lights: [CompositeLightGpu; RT_CAUSTICS_MAX_LIGHTS],
 }
 
 /// The WGSL structs' sizes, for the tests.
 #[cfg(test)]
-pub(crate) fn struct_sizes() -> [(&'static str, usize); 5] {
+pub(crate) fn struct_sizes() -> [(&'static str, usize); 6] {
     [
         ("CausticsParams", std::mem::size_of::<ParamsGpu>()),
         ("CausticTask", std::mem::size_of::<TaskGpu>()),
         ("KanseiRtCausticTile", std::mem::size_of::<TileGpu>()),
         ("KanseiRtCaustics", std::mem::size_of::<LookupGpu>()),
+        ("CompositeLight", std::mem::size_of::<CompositeLightGpu>()),
         ("CompositeParams", std::mem::size_of::<CompositeGpu>()),
     ]
 }
@@ -807,6 +844,12 @@ impl RtCausticsEffect {
             let u = a.cross(any).normalize();
             (u, a.cross(u).normalize())
         };
+        // `side` x `side` photons along an axis' basis, as many along its slant (e2: e1 is level)
+        // more as fewer across it, so a low light's land as far apart along its shadow as across
+        let cells = |side: u32, a: Vec3| {
+            let stretch = if a.y.abs() < 0.9 { a.y.abs().max(0.05).sqrt().recip() } else { 1.0 };
+            (((side as f32 / stretch).ceil() as u32).max(4), (side as f32 * stretch).ceil() as u32)
+        };
         for &(k, _) in fed {
             let tile = self.planner.tiles[k].unwrap();
             let (lo, hi) = (tile.lo, tile.hi);
@@ -835,7 +878,7 @@ impl RtCausticsEffect {
                         let disk = if self.area_emitters { self.sun_angle.max(0.0).tan() } else { 0.0 };
                         let margin = disk * ((hi - lo).length() + self.reach(lo, hi));
                         let (u, v) = ([u[0] - margin, u[1] + margin], [v[0] - margin, v[1] + margin]);
-                        let side = side_for((u[1] - u[0]).max(v[1] - v[0]));
+                        let (side, rows) = cells(side_for((u[1] - u[0]).max(v[1] - v[0])), dir);
                         // the photons' plane just outside the box, toward the light
                         let origin = dir * (t - 0.05 * (hi - lo).length() - 1e-3);
                         tasks.push(TaskGpu {
@@ -850,7 +893,7 @@ impl RtCausticsEffect {
                             color: color.to_array(),
                             du: (u[1] - u[0]) / side as f32,
                             emitter_x: (e1 * disk).to_array(),
-                            dv: (v[1] - v[0]) / side as f32,
+                            dv: (v[1] - v[0]) / rows as f32,
                             emitter_y: (e2 * disk).to_array(),
                             tile: k as u32,
                             seed: tile.history,
@@ -858,6 +901,7 @@ impl RtCausticsEffect {
                             bias,
                             layer: (k as u32 * lights + index as u32) * 2,
                             flags,
+                            rows,
                             ..Default::default()
                         });
                     }
@@ -911,7 +955,7 @@ impl RtCausticsEffect {
                         if u[0] >= u[1] || v[0] >= v[1] {
                             continue;
                         }
-                        let side = side_for((u[1] - u[0]).max(v[1] - v[0]) * distance);
+                        let (side, rows) = cells(side_for((u[1] - u[0]).max(v[1] - v[0]) * distance), axis);
                         // its emitter, as RtShadowsEffect samples it: a rectangle facing along its
                         // axis (`set_rect_emitter`; kind 2, its half sides) or its disk facing the
                         // caster (kind 1, its radius along two tangents)
@@ -935,7 +979,7 @@ impl RtCausticsEffect {
                             color: c.to_array(),
                             du: (u[1] - u[0]) / side as f32,
                             emitter_x: ex.to_array(),
-                            dv: (v[1] - v[0]) / side as f32,
+                            dv: (v[1] - v[0]) / rows as f32,
                             emitter_y: ey.to_array(),
                             light_dir: d.to_array(),
                             cos_outer: outer.cos(),
@@ -947,6 +991,7 @@ impl RtCausticsEffect {
                             bias,
                             layer: (k as u32 * lights + index as u32) * 2,
                             flags,
+                            rows,
                             ..Default::default()
                         });
                     }
@@ -957,7 +1002,7 @@ impl RtCausticsEffect {
         let mut first = 0;
         for t in &mut tasks {
             t.first = first;
-            first += t.side * t.side;
+            first += t.side * t.rows;
         }
         tasks
     }
@@ -1132,7 +1177,7 @@ impl PostProcessingEffect for RtCausticsEffect {
         let pixel_scale = 2.0 / (proj.y_axis.y.abs().max(1e-6) * height.max(1) as f32);
         let fed = self.planner.plan(&self.options, &self.casters, &self.lights, self.interval, proj * view, eye, pixel_scale);
         let tasks = self.tasks(&fed);
-        let photons: u32 = tasks.iter().map(|t| t.side * t.side).sum();
+        let photons: u32 = tasks.iter().map(|t| t.side * t.rows).sum();
         let mut fed_tiles: Vec<usize> = tasks.iter().map(|t| t.tile as usize).collect();
         fed_tiles.dedup();
         self.sent = (tasks.len(), photons, fed_tiles.len());
@@ -1191,11 +1236,15 @@ impl PostProcessingEffect for RtCausticsEffect {
             RtCausticReceivers::All => 1,
         };
         let rect = screen_rect(proj * view, &lookup, [width as f32, height as f32]);
+        let mut lit = [CompositeLightGpu::default(); RT_CAUSTICS_MAX_LIGHTS];
+        for (to, light) in lit.iter_mut().zip(&self.lights) {
+            *to = light.into();
+        }
         let (trace_size, downscale) = visibility.as_ref().map_or(([1, 1], 1), |v| (v.trace_size, v.downscale));
         queue.write_buffer(
             &gpu.composite_params,
             0,
-            bytemuck::bytes_of(&CompositeGpu { inv_proj: proj.inverse().to_cols_array(), inv_view: view.inverse().to_cols_array(), size: [width as f32, height as f32], view: self.view as u32, receivers, rect, trace_size, downscale, weighted: visibility.is_some() as u32 }),
+            bytemuck::bytes_of(&CompositeGpu { inv_proj: proj.inverse().to_cols_array(), inv_view: view.inverse().to_cols_array(), size: [width as f32, height as f32], view: self.view as u32, receivers, rect, trace_size, downscale, weighted: visibility.is_some() as u32, lights: lit }),
         );
         // the grid's group, made anew when its buffers (or its acceleration structure) are
         let (bindings, generation) = self.grid.bindings();

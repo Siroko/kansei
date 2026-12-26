@@ -147,3 +147,9 @@ fn shLitHere(emissiveAlpha: f32) -> bool {
 fn shRoughness(emissiveAlpha: f32) -> f32 {
     return clamp((emissiveAlpha - 0.05) / 0.4, 0.0, 1.0);
 }
+
+// The guide's last number: the frames of the history (under 64) and, with several rays (`movingRays`),
+// how mixed the rays round the texel were (0 to 1, in 1023 steps).
+fn shPackGuide(frames: f32, mixed: f32) -> f32 { return min(frames, 63.0) + 64.0 * round(saturate(mixed) * 1023.0); }
+fn shGuideFrames(w: f32) -> f32 { return w - 64.0 * floor(w / 64.0); }
+fn shGuideMixed(w: f32) -> f32 { return floor(w / 64.0) / 1023.0; }
