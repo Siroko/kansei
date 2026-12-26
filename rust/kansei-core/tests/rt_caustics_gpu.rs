@@ -73,8 +73,14 @@ fn glass_material() -> Material {
 
 /// A surface lit by `RtShadowsEffect` alone.
 fn floor_material() -> Material {
+    lit_material(0.0, GVec3::ZERO)
+}
+
+/// `floor_material` over `other` light of its own, its normal leaning by `bump` (as a normal map's).
+fn lit_material(other: f32, bump: GVec3) -> Material {
     let code = format!(
-        "{GBUFFER_OUT_WGSL}\n{RT_SHADOWS_GBUFFER_WGSL}\n{VERTEX}\n@fragment fn fragment_main(in: VOut) -> KanseiGBufferOut {{ return kansei_gbuffer_out_rt_lit(vec3<f32>(0.0), vec3<f32>(0.0), normalize(in.normal), vec3<f32>(0.8), 1.0, 0.04, false); }}\n"
+        "{GBUFFER_OUT_WGSL}\n{RT_SHADOWS_GBUFFER_WGSL}\n{VERTEX}\n@fragment fn fragment_main(in: VOut) -> KanseiGBufferOut {{ return kansei_gbuffer_out_rt_lit(vec3<f32>({other:?}), vec3<f32>(0.0), normalize(in.normal + vec3<f32>({:?}, {:?}, {:?})), vec3<f32>(0.8), 1.0, 0.04, false); }}\n",
+        bump.x, bump.y, bump.z
     );
     Material::new("RtLit", &code, vec![], MaterialOptions { mrt_output_count: Some(4), ..Default::default() })
 }
@@ -129,10 +135,16 @@ struct Tile {
 /// The marble (index `ior`; `core`: a tinted sphere of half its radius inside it) on the floor at
 /// x = `x`, `frames` frames of the shadows and the caustics.
 fn run(backend: RtBackend, sun: Option<GVec3>, ior: f32, core: Option<[f32; 3]>, frames: usize, x: f32) -> Option<Tile> {
+    run_on(floor_material(), backend, sun, ior, core, frames, x).map(|(tile, _)| tile)
+}
+
+/// `run` on a floor of `material`: the tile and the picture (`W` x `H`), with the way from a world point
+/// to its pixel.
+fn run_on(material: Material, backend: RtBackend, sun: Option<GVec3>, ior: f32, core: Option<[f32; 3]>, frames: usize, x: f32) -> Option<(Tile, Picture)> {
     let mut renderer = renderer()?;
     renderer.enable_rt_grid(SceneRtGridOptions { grid: RtGridOptions { dims: [64, 32, 64], cell: 0.4 / 64.0, fixed_origin: Some(glam::Vec3::new(-0.2, -0.05, -0.2)), backend, ..Default::default() }, ..Default::default() });
     let mut scene = Scene::new();
-    let mut floor = Renderable::new(BoxGeometry::new(0.4, 0.02, 0.4), floor_material()).with_rt(RtSurface::new([0.8; 3]));
+    let mut floor = Renderable::new(BoxGeometry::new(0.4, 0.02, 0.4), material).with_rt(RtSurface::new([0.8; 3]));
     floor.object.set_position(0.0, -0.01, 0.0);
     scene.add(SceneNode::Renderable(floor));
     let mut marble = Renderable::new(IcosphereGeometry::new(RADIUS, 5), glass_material()).with_rt(RtSurface::glass([1.0; 3]));
@@ -165,7 +177,8 @@ fn run(backend: RtBackend, sun: Option<GVec3>, ior: f32, core: Option<[f32; 3]>,
         })
     };
     let lit = texture(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
-    let output = texture(wgpu::TextureUsages::STORAGE_BINDING).create_view(&Default::default());
+    let picture = texture(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC);
+    let output = picture.create_view(&Default::default());
     let handle = renderer.rt_grid().unwrap().handle();
     eprintln!("asked for {backend:?}, traced with {:?}", handle.backend());
     let mut shadows = RtShadowsEffect::new(handle.clone());
@@ -191,7 +204,24 @@ fn run(backend: RtBackend, sun: Option<GVec3>, ior: f32, core: Option<[f32; 3]>,
     let texels = added.iter().zip(&taken).map(|(a, t)| [a[0] + t[0], a[1] + t[1], a[2] + t[2], a[3]]).collect();
     let centres = (0..dims[0] * dims[1]).map(|i| [min[0] + ((i % dims[0]) as f32 + 0.5) * texel, min[1] + ((i / dims[0]) as f32 + 0.5) * texel]).collect();
     let [added, taken] = [added, taken].map(|layer| layer.iter().map(|t| t[1]).collect());
-    Some(Tile { texel, texels, added, taken, history, centres })
+    let picture = Picture { pixels: read_layer(&renderer, &picture, 0, [W, H]), view_projection: camera.view_projection().to_glam() };
+    Some((Tile { texel, texels, added, taken, history, centres }, picture))
+}
+
+/// The lit image, and how the world is seen in it.
+struct Picture {
+    pixels: Vec<[f32; 4]>,
+    view_projection: glam::Mat4,
+}
+
+impl Picture {
+    /// The light (green) at a world point's pixel.
+    fn at(&self, p: GVec3) -> f32 {
+        let q = self.view_projection.project_point3(p);
+        let (x, y) = ((q.x * 0.5 + 0.5) * W as f32, (0.5 - q.y * 0.5) * H as f32);
+        assert!((0.0..W as f32).contains(&x) && (0.0..H as f32).contains(&y), "{p} is in the picture");
+        self.pixels[y as usize * W as usize + x as usize][1]
+    }
 }
 
 /// The light's flux into the marble (lm): the spot light's intensity times the solid angle the
@@ -379,5 +409,44 @@ fn a_rolling_marbles_shadow_is_smooth_under_a_low_sun() {
         let Some((mean, rms)) = low_sun_shadow(RtBackend::Software, elevation) else { return eprintln!("no GPU adapter: skipping") };
         assert!((mean - 1.0).abs() < 0.02, "the shadow takes the direct light whole ({mean} at {elevation} degrees)");
         assert!(rms < 0.06, "and evenly ({rms} at {elevation} degrees)");
+    }
+}
+
+/// The darkest pixel well inside the marble's shadow (where its glass brings no light) under a sun 20
+/// degrees up, on a floor lit by `OTHER` besides whose normal leans by `lean` toward the sun (away:
+/// negative), as a share of `OTHER`.
+fn shadow_on_bumps(backend: RtBackend, lean: f32, frames: usize) -> Option<f32> {
+    const OTHER: f32 = 1.0;
+    let (s, c) = 20f32.to_radians().sin_cos();
+    let sun = GVec3::new(0.8 * c, -s, -0.6 * c);
+    let (_, picture) = run_on(lit_material(OTHER, GVec3::new(-0.8, 0.0, 0.6) * lean), backend, Some(sun), 1.5, None, frames, 0.0)?;
+    let at = shadow_centre(Some(sun), 0.0);
+    // its far half: the light the glass brings lands nearer the marble
+    let mut seen = Vec::new();
+    for along in 0..24 {
+        for across in -8..=8 {
+            let (u, v) = (along as f32 / 24.0 * 0.8, across as f32 / 8.0 * 0.8);
+            if u.hypot(v) < 0.8 {
+                let (u, v) = (u * RADIUS / s, v * RADIUS);
+                seen.push(picture.at(GVec3::new(at[0] + 0.8 * u + 0.6 * v, 0.0, at[1] - 0.6 * u + 0.8 * v)) / OTHER);
+            }
+        }
+    }
+    seen.sort_by(f32::total_cmp);
+    eprintln!("normals leaning {lean} to the sun, {frames} frames: the shadow's darkest pixel {:.2} of the light left, its median {:.2}, its brightest {:.2}", seen[0], seen[seen.len() / 2], seen[seen.len() - 1]);
+    Some(seen[0])
+}
+
+/// A glass's shadow takes from a pixel what the sun gives that pixel, its normal map's bump facing the sun
+/// or not, and no more: the floor's other light is left whole, and little beside it (what the glass brings).
+#[test]
+fn a_marbles_shadow_on_a_bumpy_floor_leaves_the_other_light() {
+    for frames in [1, 64] {
+        let Some(flat) = shadow_on_bumps(RtBackend::Software, 0.0, frames) else { return eprintln!("no GPU adapter: skipping") };
+        for lean in [-0.2, 0.2] {
+            let darkest = shadow_on_bumps(RtBackend::Software, lean, frames).unwrap();
+            assert!(darkest > 0.97, "never darker than the light left ({darkest}, leaning {lean}, {frames} frames)");
+            assert!((darkest - flat).abs() < 0.2, "as dark as where it is flat ({darkest} and {flat}, leaning {lean}, {frames} frames)");
+        }
     }
 }

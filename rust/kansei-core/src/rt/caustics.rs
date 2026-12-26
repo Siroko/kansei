@@ -171,6 +171,38 @@ pub(crate) struct LookupGpu {
     tiles: [TileGpu; RT_CAUSTICS_MAX_CASTERS],
 }
 
+/// The WGSL `CompositeLight`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+struct CompositeLightGpu {
+    position: [f32; 3],
+    kind: u32,
+    direction: [f32; 3],
+    range: f32,
+    color: [f32; 3],
+    cos_outer: f32,
+    cos_inner: f32,
+    _pad: [f32; 3],
+}
+
+impl From<&CausticLight> for CompositeLightGpu {
+    fn from(light: &CausticLight) -> Self {
+        match *light {
+            CausticLight::Sun { direction, color } => Self { direction: direction.to_array(), color: color.to_array(), ..Default::default() },
+            CausticLight::Spot { position, direction, color, range, cone: (outer, inner), .. } => Self {
+                position: position.to_array(),
+                kind: 1,
+                direction: direction.to_array(),
+                range,
+                color: color.to_array(),
+                cos_outer: outer.cos(),
+                cos_inner: inner.cos(),
+                _pad: [0.0; 3],
+            },
+        }
+    }
+}
+
 /// The WGSL `CompositeParams`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -184,16 +216,18 @@ struct CompositeGpu {
     trace_size: [u32; 2],
     downscale: u32,
     weighted: u32,
+    lights: [CompositeLightGpu; RT_CAUSTICS_MAX_LIGHTS],
 }
 
 /// The WGSL structs' sizes, for the tests.
 #[cfg(test)]
-pub(crate) fn struct_sizes() -> [(&'static str, usize); 5] {
+pub(crate) fn struct_sizes() -> [(&'static str, usize); 6] {
     [
         ("CausticsParams", std::mem::size_of::<ParamsGpu>()),
         ("CausticTask", std::mem::size_of::<TaskGpu>()),
         ("KanseiRtCausticTile", std::mem::size_of::<TileGpu>()),
         ("KanseiRtCaustics", std::mem::size_of::<LookupGpu>()),
+        ("CompositeLight", std::mem::size_of::<CompositeLightGpu>()),
         ("CompositeParams", std::mem::size_of::<CompositeGpu>()),
     ]
 }
@@ -1202,11 +1236,15 @@ impl PostProcessingEffect for RtCausticsEffect {
             RtCausticReceivers::All => 1,
         };
         let rect = screen_rect(proj * view, &lookup, [width as f32, height as f32]);
+        let mut lit = [CompositeLightGpu::default(); RT_CAUSTICS_MAX_LIGHTS];
+        for (to, light) in lit.iter_mut().zip(&self.lights) {
+            *to = light.into();
+        }
         let (trace_size, downscale) = visibility.as_ref().map_or(([1, 1], 1), |v| (v.trace_size, v.downscale));
         queue.write_buffer(
             &gpu.composite_params,
             0,
-            bytemuck::bytes_of(&CompositeGpu { inv_proj: proj.inverse().to_cols_array(), inv_view: view.inverse().to_cols_array(), size: [width as f32, height as f32], view: self.view as u32, receivers, rect, trace_size, downscale, weighted: visibility.is_some() as u32 }),
+            bytemuck::bytes_of(&CompositeGpu { inv_proj: proj.inverse().to_cols_array(), inv_view: view.inverse().to_cols_array(), size: [width as f32, height as f32], view: self.view as u32, receivers, rect, trace_size, downscale, weighted: visibility.is_some() as u32, lights: lit }),
         );
         // the grid's group, made anew when its buffers (or its acceleration structure) are
         let (bindings, generation) = self.grid.bindings();

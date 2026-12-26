@@ -5,8 +5,8 @@
 // upward-facing surface under a tile, times its albedo / pi (not on glass or the sky, and with
 // `receivers` 0 only on the surfaces RtShadowsEffect lights, whose direct light passes through
 // glass), the light each light's photons take away `weighted` by RtShadowsEffect's visibility of
-// that light there (the light they add is theirs, traced from the emitter). Prefixed with
-// rt_caustics_lookup.wgsl.
+// that light there (the light they add is theirs, traced from the emitter), and never more of it
+// than that light gives the pixel (`given`). Prefixed with rt_caustics_lookup.wgsl.
 
 const CAUSTICS_WEIGHT : f32 = 4096.0;
 
@@ -35,6 +35,21 @@ fn resolve(@builtin(global_invocation_id) gid : vec3u) {
     textureStore(mapOut, gid.xy, layer, vec4f(mix(previous.rgb, e, t.blend), height));
 }
 
+// A light that sends photons, as RtShadowsEffect lights a surface by it: `kind` 0 a directional light
+// (`color` its illuminance facing it, lux), 1 a spot light (its intensity, cd).
+struct CompositeLight {
+    position  : vec3f,
+    kind      : u32,
+    direction : vec3f,
+    range     : f32,
+    color     : vec3f,
+    cosOuter  : f32,
+    cosInner  : f32,
+    _pad0     : f32,
+    _pad1     : f32,
+    _pad2     : f32,
+}
+
 struct CompositeParams {
     invProj   : mat4x4f,
     invView   : mat4x4f,
@@ -50,6 +65,7 @@ struct CompositeParams {
     traceSize : vec2u,
     downscale : u32,
     weighted  : u32,
+    lights    : array<CompositeLight, 8>,
 }
 
 @group(0) @binding(0) var<uniform> cc : CompositeParams;
@@ -111,6 +127,46 @@ fn visibility(px: vec2u, z: f32, n: vec3f) -> array<f32, 8> {
     return array<f32, 8>(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
 }
 
+fn worldAt(px: vec2i, depth: f32) -> vec3f {
+    let uv = (vec2f(px) + 0.5) / cc.size;
+    let view = cc.invProj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    return (cc.invView * vec4f(view.xyz / view.w, 1.0)).xyz;
+}
+
+// The surface's own normal at a pixel (its world point `world`), without its normal map's bumps: from
+// the depths beside it, each way the nearer in depth of the two; `n` where there are none.
+fn faceNormal(px: vec2i, depth: f32, world: vec3f, n: vec3f) -> vec3f {
+    let last = vec2i(cc.size) - 1;
+    var side = array<vec3f, 2>(vec3f(0.0), vec3f(0.0));
+    for (var k = 0; k < 2; k++) {
+        let o = select(vec2i(0, 1), vec2i(1, 0), k == 0);
+        let a = clamp(px - o, vec2i(0), last);
+        let b = clamp(px + o, vec2i(0), last);
+        let da = textureLoad(depthTex, a, 0);
+        let db = textureLoad(depthTex, b, 0);
+        let back = all(b == px) || (any(a != px) && abs(da - depth) < abs(db - depth));
+        side[k] = select(worldAt(b, db) - world, world - worldAt(a, da), back);
+    }
+    let f = cross(side[1], side[0]);
+    let l = length(f);
+    if (l < 1e-12) { return n; }
+    return f / l * select(-1.0, 1.0, dot(f, n) > 0.0);
+}
+
+// The light `light` gives p unshadowed: the way to it, and its illuminance facing it (lux).
+struct Given { toLight: vec3f, lux: vec3f }
+
+fn given(light: CompositeLight, p: vec3f) -> Given {
+    if (light.kind == 0u) { return Given(-light.direction, light.color); }
+    let to = light.position - p;
+    let d = max(length(to), 1e-4);
+    let l = to / d;
+    let cone = saturate((dot(-l, light.direction) - light.cosOuter) / max(light.cosInner - light.cosOuter, 1e-4));
+    let r = d * d / (light.range * light.range);
+    let window = saturate(1.0 - r * r);
+    return Given(l, light.color * (window * window * cone * cone / (d * d)));
+}
+
 @compute @workgroup_size(8, 8)
 fn composite(@builtin(global_invocation_id) gid : vec3u) {
     if (any(vec2f(gid.xy) >= cc.size)) { return; }
@@ -139,6 +195,7 @@ fn composite(@builtin(global_invocation_id) gid : vec3u) {
         // RtShadowsEffect's visibility of it, read the first time a light takes any
         var vis = array<f32, 8>(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
         var read = cc.weighted == 0u;
+        var face = vec3f(0.0);
         if (lookup.enabled != 0u && n.y >= 0.3) {
             for (var k = 0u; k < min(lookup.count, KANSEI_RT_CAUSTIC_TILES); k++) {
                 let t = lookup.tiles[k];
@@ -160,7 +217,15 @@ fn composite(@builtin(global_invocation_id) gid : vec3u) {
                         read = true;
                     }
                     let slot = kansei_rt_caustics_shadow_slot(lookup, l);
-                    white += taken.rgb * select(1.0, saturate(vis[min(slot, 7u)]), slot < 8u);
+                    // what the light gives this very pixel, its normal map's bump facing it more or less
+                    // than the surface under it does: the photons know the surface alone, and lie
+                    // unevenly in a moving caster's one frame. No more is taken than was given (or a
+                    // bump turned from a low light is left black in a glass's shadow)
+                    if (all(face == vec3f(0.0))) { face = faceNormal(vec2i(px), depth, world, n); }
+                    let g = given(cc.lights[l], world);
+                    let faces = max(dot(n, g.toLight), 0.0);
+                    let took = min(-taken.rgb * (faces / max(dot(face, g.toLight), 0.05)), g.lux * faces);
+                    white -= took * select(1.0, saturate(vis[min(slot, 7u)]), slot < 8u);
                 }
             }
         }
