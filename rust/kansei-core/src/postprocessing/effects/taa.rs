@@ -18,11 +18,16 @@ pub struct TemporalAAOptions {
     /// Half-size of the history clip box in standard deviations of the neighbourhood (lower:
     /// less ghosting, more flicker).
     pub variance_gamma: f32,
+    /// How much what is seen in the surfaces that write their velocity changes in ways it doesn't tell,
+    /// 0 to 1: the pattern in a rolling glass ball, a screen's film. There a pixel whose history is far
+    /// from what this frame shows takes this frame's samples, smoothly interpolated: upsampled, the
+    /// history's clipping would show each rendered pixel as a block. 0 (the default): never.
+    pub changing: f32,
 }
 
 impl Default for TemporalAAOptions {
     fn default() -> Self {
-        Self { feedback_max: 0.95, feedback_min: 0.85, exposure: 1.0, variance_gamma: 1.0 }
+        Self { feedback_max: 0.95, feedback_min: 0.85, exposure: 1.0, variance_gamma: 1.0, changing: 0.0 }
     }
 }
 
@@ -41,6 +46,8 @@ struct TaaParamsGpu {
     has_history: u32,
     has_velocity: u32,
     input_size: [f32; 2],
+    changing: f32,
+    _pad: [f32; 3],
 }
 
 struct Gpu {
@@ -190,6 +197,8 @@ impl TemporalAAEffect {
             has_history: self.has_history as u32,
             has_velocity: has_velocity as u32,
             input_size: [input.0 as f32, input.1 as f32],
+            changing: o.changing.clamp(0.0, 1.0),
+            _pad: [0.0; 3],
         }
     }
 

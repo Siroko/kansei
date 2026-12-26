@@ -38,6 +38,10 @@ struct TaaParams {
     hasHistory    : u32,
     hasVelocity   : u32,
     inputSize     : vec2f,     // rendered size: the colour, depth and velocity textures
+    changing      : f32,       // how much the surfaces that write their velocity change in ways it doesn't tell
+    _pad0         : f32,
+    _pad1         : f32,
+    _pad2         : f32,
 }
 
 @group(0) @binding(0) var currentTex    : texture_2d<f32>;
@@ -136,10 +140,16 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
 
     var filtered = vec3f(0.0);
     var filterWeight = 0.0;
+    // the same samples interpolated as widely as they are apart
+    var smoothed = vec3f(0.0);
+    var smoothWeight = 0.0;
     var m1 = vec3f(0.0);
     var m2 = vec3f(0.0);
     var lo = vec3f(1e9);
     var hi = vec3f(-1e9);
+    // and the second lowest and highest, which a lone sample doesn't move
+    var lo2 = vec3f(1e9);
+    var hi2 = vec3f(-1e9);
     var closestDepth = 1.0;
     var closest = base;
     for (var y = -1; y <= 1; y++) {
@@ -154,8 +164,14 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
             let w = exp(-2.29 * dot(d, d));
             filtered += c * w;
             filterWeight += w;
+            let r = d / scale;
+            let v = exp(-2.29 * dot(r, r));
+            smoothed += c * v;
+            smoothWeight += v;
             m1 += c;
             m2 += c * c;
+            lo2 = min(lo2, max(lo, c));
+            hi2 = max(hi2, min(hi, c));
             lo = min(lo, c);
             hi = max(hi, c);
             let z = textureLoad(depthTex, q, 0);
@@ -224,6 +240,13 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
         // (the total weight is over 1 at 1:1, whatever the jitter)
         let currentWeight = (1.0 - feedback) * saturate(filterWeight);
         result = mix(current, history, feedback / max(feedback + currentWeight, 1e-8));
+        if (written && p.changing > 0.0) {
+            // farther from this frame's picture than the finer detail the history holds of the same
+            // thing explains (a share of the colours round it): what is seen there has changed
+            let now = clamp(smoothed / smoothWeight, lo2, hi2);
+            let off = length(result - now) / max(length(hi - lo), 1e-3);
+            result = mix(result, now, p.changing * smoothstep(0.15, 0.45, off));
+        }
     }
 
     var rgb = fromWorking(result);
