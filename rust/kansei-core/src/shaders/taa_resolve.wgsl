@@ -107,14 +107,18 @@ fn sampleHistory(uv: vec2f) -> vec3f {
     return max(c / w, vec3f(0.0));
 }
 
-// Last frame's view depth (camera motion only) of the surface at screen `uv` and `depth`.
-fn previousViewDepth(uv: vec2f, depth: f32) -> f32 {
+// How far the depth the history saw is from the surface's at screen `uv` and `depth` last frame, as a
+// share of it: where a still surface was (camera motion only) or, for one with a motion of its own
+// (`moves`: it wrote its velocity, which tells no depth), at the distance it is now if that is
+// closer: a thing that goes with the camera, a ball ahead of a chase camera, keeps its distance.
+fn depthMismatch(historyDepth: f32, uv: vec2f, depth: f32, moves: bool) -> f32 {
     let w = p.invViewProj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    return (p.prevViewProj * vec4f(w.xyz / w.w, 1.0)).w;
-}
-
-fn depthMismatch(historyDepth: f32, prevViewDepth: f32) -> f32 {
-    return abs(historyDepth - prevViewDepth) / max(prevViewDepth, 1e-3);
+    let surface = vec4f(w.xyz / w.w, 1.0);
+    let before = (p.prevViewProj * surface).w;
+    let mismatch = abs(historyDepth - before) / max(before, 1e-3);
+    if (!moves) { return mismatch; }
+    let now = (p.viewProj * surface).w;
+    return min(mismatch, abs(historyDepth - now) / max(now, 1e-3));
 }
 
 @compute @workgroup_size(8, 8)
@@ -190,12 +194,10 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     }
     let prevUV = uv - velocity;
 
-    // this pixel's surface: its view depth now, and (camera motion only) last frame
+    // this pixel's surface: its view depth now
     let depth = textureLoad(depthTex, base, 0);
     let wp = p.invViewProj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    let surface = vec4f(wp.xyz / wp.w, 1.0);
-    let viewDepth = (p.viewProj * surface).w;
-    let prevViewDepth = (p.prevViewProj * surface).w;
+    let viewDepth = (p.viewProj * vec4f(wp.xyz / wp.w, 1.0)).w;
 
     var result = current;
     if (p.hasHistory != 0u && all(prevUV >= vec2f(0.0)) && all(prevUV <= vec2f(1.0))) {
@@ -205,7 +207,7 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
         var feedback = mix(p.feedbackMax, p.feedbackMin, saturate(motionPx / 8.0));
         // disocclusion: the nearest history texel saw a surface at another depth
         let historyDepth = textureLoad(historyTex, clamp(vec2i(prevUV * p.size), vec2i(0), size - 1), 0).a;
-        var mismatch = depthMismatch(historyDepth, prevViewDepth);
+        var mismatch = depthMismatch(historyDepth, uv, depth, written);
         if (any(inSize != size)) {
             // upsampling, the jitter moves which surface the (coarser) rendered pixel under
             // this one sees from frame to frame: keep the history if it saw the surface of any
@@ -214,7 +216,7 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
             for (var k = 0; k < 4; k++) {
                 let q = clamp(corner + vec2i(k & 1, k >> 1), vec2i(0), inSize - 1);
                 let quv = (vec2f(q) + 0.5) / p.inputSize;
-                mismatch = min(mismatch, depthMismatch(historyDepth, previousViewDepth(quv, textureLoad(depthTex, q, 0))));
+                mismatch = min(mismatch, depthMismatch(historyDepth, quv, textureLoad(depthTex, q, 0), written));
             }
         }
         feedback *= 1.0 - smoothstep(0.02, 0.08, mismatch);
