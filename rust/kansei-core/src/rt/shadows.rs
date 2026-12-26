@@ -7,6 +7,7 @@ use crate::lights::Light;
 use crate::postprocessing::PostProcessingEffect;
 use crate::renderers::GBuffer;
 
+use super::drawn_view::DrawnView;
 use super::{RtBackend, RtGridHandle, RT_OPAQUE_WGSL};
 
 /// The most lights one `RtShadowsEffect` shades (the first directional and spot lights).
@@ -451,9 +452,7 @@ impl PostProcessingEffect for RtShadowsEffect {
             self.prev_view_proj = None;
         }
         self.last_camera_frame = Some(camera_frame);
-        let proj = camera.projection_matrix.to_glam();
-        let view = camera.view_matrix.to_glam();
-        let view_proj = proj * view;
+        let drawn = DrawnView::new(camera, self.prev_view_proj);
         let mut flags = 0;
         if self.prev_view_proj.is_some() {
             flags |= FLAG_HISTORY;
@@ -463,10 +462,10 @@ impl PostProcessingEffect for RtShadowsEffect {
         }
         let iterations = (self.iterations as usize).min(ITERATIONS);
         let base = ParamsGpu {
-            inv_proj: proj.inverse().to_cols_array(),
-            inv_view: view.inverse().to_cols_array(),
-            view_proj: view_proj.to_cols_array(),
-            prev_view_proj: self.prev_view_proj.unwrap_or(view_proj).to_cols_array(),
+            inv_proj: drawn.inv_proj.to_cols_array(),
+            inv_view: drawn.inv_view.to_cols_array(),
+            view_proj: drawn.view_proj.to_cols_array(),
+            prev_view_proj: drawn.prev_view_proj.to_cols_array(),
             full_size: [width as f32, height as f32],
             trace_size: [tw as f32, th as f32],
             frame: self.frame,
@@ -598,7 +597,7 @@ impl PostProcessingEffect for RtShadowsEffect {
             frame: camera_frame,
         });
         self.frame = self.frame.wrapping_add(1);
-        self.prev_view_proj = Some(view_proj);
+        self.prev_view_proj = Some(camera.view_projection().to_glam());
     }
 
     fn resize(&mut self, _width: u32, _height: u32, _gbuffer: &GBuffer) {}

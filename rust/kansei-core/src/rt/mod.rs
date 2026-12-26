@@ -48,6 +48,7 @@
 
 mod caustics;
 mod diffuse;
+mod drawn_view;
 mod effect;
 mod grid;
 mod lamps;
