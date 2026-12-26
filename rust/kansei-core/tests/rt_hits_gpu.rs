@@ -257,29 +257,48 @@ fn a_metal_floor_reflects_in_its_colour() {
     assert!(worst < 0.1);
 }
 
+/// Fine white bars seen through a clear glass ball, drawn as `glass` says.
+fn bars_through_a_ball(glass: RtGlass, frames: usize, all: bool) -> Option<Vec<[f32; 4]>> {
+    let mut parts: Vec<Renderable> = (0..24)
+        .map(|k| {
+            let mut bar = Renderable::new(BoxGeometry::new(0.02, 0.9, 0.02), material(MATTE)).with_rt(RtSurface::new([0.9; 3]));
+            bar.object.set_position(-0.46 + 0.04 * k as f32, 0.5, -0.9);
+            bar
+        })
+        .collect();
+    let mut ball = Renderable::new(SphereGeometry::new(0.35, 64, 48), material("kansei_gbuffer_out_glass(n, vec3<f32>(1.0), 1.5, 0.0)")).with_rt(RtSurface::glass([1.0; 3]));
+    ball.object.set_position(0.0, 0.5, 0.2);
+    parts.push(ball);
+    image(MATTE, parts, lamp(FRONT + GVec3::new(0.0, 0.5, 0.0)), RtReflectionsView::Lit, Some(glass), frames, all)
+}
+
+/// The pixels well inside that ball's outline.
+fn ball_pixels() -> Vec<usize> {
+    (0..(W * H) as usize).filter(|&i| ((i as f32 % W as f32) - 79.5).hypot((i as u32 / W) as f32 - 46.0) < 14.0).collect()
+}
+
+#[test]
+fn the_checkerboard_traces_half_of_the_glass_and_fills_the_rest_from_it() {
+    let Some(full) = bars_through_a_ball(RtGlass::default(), 1, false) else { return eprintln!("no GPU adapter: skipping") };
+    let checker = bars_through_a_ball(RtGlass { checkerboard: true, ..Default::default() }, 1, false).unwrap();
+    let ball = ball_pixels();
+    // the pixels of one colour of the board: the very light the full pass traces there
+    let off = |odd: u32| ball.iter().filter(|&&i| (i as u32 % W + i as u32 / W) % 2 == odd && full[i] != checker[i]).count();
+    let (even, odd) = (off(0), off(1));
+    let light = |image: &[[f32; 4]]| ball.iter().map(|&i| image[i][0]).sum::<f32>() / ball.len() as f32;
+    eprintln!("of {} pixels, off the full pass's: {even} on one colour of the board, {odd} on the other; light {:.4} and {:.4}", ball.len(), light(&full), light(&checker));
+    assert_eq!(even.min(odd), 0, "traced");
+    assert!(even.max(odd) > ball.len() / 8, "filled in");
+    assert!((light(&checker) / light(&full) - 1.0).abs() < 0.05, "as much light");
+}
+
 #[test]
 fn several_paths_a_pixel_smooth_what_clear_glass_bends() {
-    let glass = "kansei_gbuffer_out_glass(n, vec3<f32>(1.0), 1.5, 0.0)";
-    // fine white bars seen through a ball
-    let bars = || {
-        let mut all: Vec<Renderable> = (0..24)
-            .map(|k| {
-                let mut bar = Renderable::new(BoxGeometry::new(0.02, 0.9, 0.02), material(MATTE)).with_rt(RtSurface::new([0.9; 3]));
-                bar.object.set_position(-0.46 + 0.04 * k as f32, 0.5, -0.9);
-                bar
-            })
-            .collect();
-        let mut ball = Renderable::new(SphereGeometry::new(0.35, 64, 48), material(glass)).with_rt(RtSurface::glass([1.0; 3]));
-        ball.object.set_position(0.0, 0.5, 0.2);
-        all.push(ball);
-        all
-    };
-    let run = |clear_samples: u32, frames: usize, all: bool| image(MATTE, bars(), lamp(FRONT + GVec3::new(0.0, 0.5, 0.0)), RtReflectionsView::Lit, Some(RtGlass { clear_samples, ..Default::default() }), frames, all);
+    let run = |clear_samples: u32, frames: usize, all: bool| bars_through_a_ball(RtGlass { clear_samples, ..Default::default() }, frames, all);
     let Some(mean) = run(8, 48, true) else { return eprintln!("no GPU adapter: skipping") };
     let one = run(1, 1, false).unwrap();
     let four = run(4, 1, false).unwrap();
-    // inside the ball's outline
-    let ball: Vec<usize> = (0..(W * H) as usize).filter(|&i| ((i as f32 % W as f32) - 79.5).hypot((i as u32 / W) as f32 - 46.0) < 14.0).collect();
+    let ball = ball_pixels();
     let error = |image: &[[f32; 4]]| (ball.iter().map(|&i| (image[i][0] - mean[i][0]).powi(2)).sum::<f32>() / ball.len() as f32).sqrt();
     let light = |image: &[[f32; 4]]| ball.iter().map(|&i| image[i][0]).sum::<f32>() / ball.len() as f32;
     eprintln!("one frame off the pixels' mean by {:.4} with a path a pixel, {:.4} with four; light {:.4}, {:.4}, {:.4}", error(&one), error(&four), light(&one), light(&four), light(&mean));
