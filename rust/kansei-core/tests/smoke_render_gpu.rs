@@ -15,15 +15,22 @@ use kansei_core::simulations::smoke::*;
 
 const BACKGROUND: f32 = 0.3;
 
+/// Held by the test that has the GPU.
+type Turn = std::sync::MutexGuard<'static, ()>;
+
 /// The adapter the renderer would take: `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF`
-/// choose another (a PC with two cards runs these on the integrated one by itself).
-fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+/// choose another (a PC with two cards runs these on the integrated one by itself). One test at a
+/// time: a dozen devices opened at once crash some drivers, or find no adapter.
+fn gpu() -> Option<(Turn, wgpu::Device, wgpu::Queue)> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|failed| failed.into_inner());
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let Ok(adapter) = pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(&instance, None)) else {
         eprintln!("no GPU adapter: skipping");
         return None;
     };
-    Some(pollster::block_on(adapter.request_device(&Default::default())).unwrap())
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    Some((turn, device, queue))
 }
 
 fn f16_to_f32(h: u16) -> f32 {
@@ -206,7 +213,7 @@ fn cpu(s: &Scene, x: u32, y: u32, fog: f32, ambient: f32, boxes: &[(glam::Vec3, 
 
 #[test]
 fn smoke_with_no_density_leaves_the_fog_as_it_was() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let s = scene(&device, &queue, (64, 32), |_, _| Some(12.0));
     let mut alone = fog(0.05, 1.0);
     let want = render(&device, &queue, &mut alone, &s, 1);
@@ -224,7 +231,7 @@ fn smoke_with_no_density_leaves_the_fog_as_it_was() {
 
 #[test]
 fn thin_smoke_scatters_as_the_fog_does() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let s = scene(&device, &queue, (64, 32), |_, _| Some(20.0));
     let sun = Light::Directional(DirectionalLight::new(Vec3::new(-0.4, -0.5, -0.6), Vec3::new(1.0, 1.0, 1.0), 3.0));
     let mut alone = fog(0.02, 0.05);
@@ -242,7 +249,7 @@ fn thin_smoke_scatters_as_the_fog_does() {
 
 #[test]
 fn dense_smoke_hides_the_fog_behind_it() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let s = scene(&device, &queue, (64, 32), |_, _| None);
     let mut sim = SmokeSimulation::new(&device, &queue);
     let mut black = smoke_box(Vec3::new(0.0, 1.0, -6.0), Vec3::new(30.0, 30.0, 2.0), 50.0);
@@ -266,7 +273,7 @@ fn dense_smoke_hides_the_fog_behind_it() {
 
 #[test]
 fn fog_in_front_veils_the_smoke() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let s = scene(&device, &queue, (64, 32), |_, _| None);
     let mut sim = SmokeSimulation::new(&device, &queue);
     sim.add(smoke_box(Vec3::new(0.0, 1.0, -8.5), Vec3::new(30.0, 30.0, 1.0), 2.0));
@@ -287,7 +294,7 @@ fn fog_in_front_veils_the_smoke() {
 
 #[test]
 fn the_smoke_is_darker_away_from_the_light() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let s = scene(&device, &queue, (128, 64), |_, _| None);
     let mut sim = SmokeSimulation::new(&device, &queue);
     let mut ball = smoke_box(Vec3::new(0.0, 1.0, -3.0), Vec3::new(1.2, 1.2, 1.2), 0.0);
@@ -324,7 +331,7 @@ fn the_smoke_is_darker_away_from_the_light() {
 
 #[test]
 fn the_camera_inside_a_volume_sees_the_smoke_around_it() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let s = scene(&device, &queue, (64, 32), |_, _| None);
     let mut sim = SmokeSimulation::new(&device, &queue);
     sim.add(smoke_box(Vec3::new(0.0, 1.0, 0.0), Vec3::new(4.0, 4.0, 4.0), 0.5));
@@ -349,7 +356,7 @@ fn the_camera_inside_a_volume_sees_the_smoke_around_it() {
 
 #[test]
 fn smoke_behind_a_surface_is_hidden() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let plane = |x: u32, _y: u32| (x < 32).then_some(1.0);
     let s = scene(&device, &queue, (64, 32), plane);
     let mut sim = SmokeSimulation::new(&device, &queue);
@@ -381,7 +388,7 @@ fn smoke_behind_a_surface_is_hidden() {
 
 #[test]
 fn a_moved_volume_leaves_no_ghost() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let s = scene(&device, &queue, (64, 32), |_, _| Some(10.0));
     let background = render(&device, &queue, &mut fog(0.02, 0.5), &s, 1);
     let mut sim = SmokeSimulation::new(&device, &queue);
@@ -409,7 +416,7 @@ fn a_moved_volume_leaves_no_ghost() {
 
 #[test]
 fn history_survives_a_resize() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let small = scene(&device, &queue, (64, 32), |_, _| Some(10.0));
     let large = scene(&device, &queue, (96, 48), |_, _| Some(10.0));
     let mut sim = SmokeSimulation::new(&device, &queue);
@@ -462,7 +469,7 @@ fn centroid_column(img: &[[f32; 4]], background: &[[f32; 4]], w: u32, rows: std:
 
 #[test]
 fn the_history_follows_the_gas() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let s = scene(&device, &queue, (512, 256), |_, _| Some(10.0));
     let background = render(&device, &queue, &mut fog(0.02, 0.5), &s, 1);
     // a ball of smoke carried along +x at 0.5 m/s: no projection (a closed box's would stop a
@@ -506,7 +513,7 @@ fn the_history_follows_the_gas() {
 
 #[test]
 fn overlapping_volumes_march_as_one_medium() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let s = scene(&device, &queue, (64, 32), |_, _| Some(12.0));
     let render_boxes = |boxes: &[(Vec3, Vec3, f32)]| {
         let mut sim = SmokeSimulation::new(&device, &queue);
@@ -535,7 +542,7 @@ fn overlapping_volumes_march_as_one_medium() {
 
 #[test]
 fn switching_levels_at_runtime_keeps_rendering() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let s = scene(&device, &queue, (64, 32), |_, _| Some(6.0));
     let mut sim = SmokeSimulation::new(&device, &queue);
     let source = SmokeSource { position: Vec3::new(0.0, 0.5, -3.0), radius: 0.05, ..Default::default() };
@@ -566,7 +573,7 @@ fn switching_levels_at_runtime_keeps_rendering() {
 /// (the simulation's grids are gone; the fog marches nothing).
 #[test]
 fn dropping_the_simulation_leaves_the_fog_rendering() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let s = scene(&device, &queue, (64, 32), |_, _| Some(6.0));
     let mut sim = SmokeSimulation::new(&device, &queue);
     sim.add(smoke_box(Vec3::new(0.0, 1.0, -3.0), Vec3::new(2.0, 2.0, 2.0), 0.5));

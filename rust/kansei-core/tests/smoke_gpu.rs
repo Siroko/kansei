@@ -4,15 +4,22 @@
 use kansei_core::math::Vec3;
 use kansei_core::simulations::smoke::*;
 
+/// Held by the test that has the GPU.
+type Turn = std::sync::MutexGuard<'static, ()>;
+
 /// The adapter the renderer would take: `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF`
-/// choose another (a PC with two cards runs these on the integrated one by itself).
-fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+/// choose another (a PC with two cards runs these on the integrated one by itself). One test at a
+/// time: a dozen devices opened at once crash some drivers, or find no adapter.
+fn gpu() -> Option<(Turn, wgpu::Device, wgpu::Queue)> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|failed| failed.into_inner());
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let Ok(adapter) = pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(&instance, None)) else {
         eprintln!("no GPU adapter: skipping");
         return None;
     };
-    Some(pollster::block_on(adapter.request_device(&Default::default())).unwrap())
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    Some((turn, device, queue))
 }
 
 fn f16_to_f32(h: u16) -> f32 {
@@ -63,7 +70,7 @@ fn read_scalars(device: &wgpu::Device, queue: &wgpu::Queue, sim: &SmokeSimulatio
 
 #[test]
 fn a_sphere_fill_fills_its_cells() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let mut sim = SmokeSimulation::new(&device, &queue);
     let mut volume = SmokeVolume::new(Vec3::new(0.5, 0.5, 0.5), Vec3::new(1.0, 1.0, 1.0), SmokeMotion::fluid());
     volume.resolution = 32;
@@ -157,7 +164,7 @@ fn fluid(f: impl FnOnce(&mut FluidSmokeSettings)) -> SmokeMotion {
 
 #[test]
 fn the_projection_leaves_no_divergence() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let mut sim = SmokeSimulation::new(&device, &queue);
     let motion = fluid(|s| {
         (s.buoyancy, s.weight, s.vorticity, s.cooling, s.pressure_iterations) = (0.0, 0.0, 0.0, 0.0, 1000);
@@ -207,7 +214,7 @@ fn hot_blob(dissipation: f32) -> SmokeVolume {
 
 #[test]
 fn a_hot_blob_rises() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let mut sim = SmokeSimulation::new(&device, &queue);
     let v = hot_blob(SmokeLook::default().dissipation);
     let size = v.size;
@@ -226,7 +233,7 @@ fn a_hot_blob_rises() {
 
 #[test]
 fn the_gas_stays_finite_and_in_its_box() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let mut sim = SmokeSimulation::new(&device, &queue);
     let v = hot_blob(0.0);
     let size = v.size;
@@ -251,7 +258,7 @@ fn the_gas_stays_finite_and_in_its_box() {
 /// off to a side, larger, and near a corner, where the advection alone makes two thirds more.
 #[test]
 fn the_fluid_neither_makes_nor_loses_gas() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let mut sim = SmokeSimulation::new(&device, &queue);
     let balls = [(Vec3::new(0.5, 0.3, 0.5), 0.15), (Vec3::new(0.42, 0.3, 0.55), 0.15), (Vec3::new(0.5, 0.35, 0.5), 0.22), (Vec3::new(0.25, 0.25, 0.3), 0.12)];
     let ids = balls.map(|(center, radius)| {
@@ -277,7 +284,7 @@ fn the_fluid_neither_makes_nor_loses_gas() {
 /// A plume holds what its source gave it, less what dissipated.
 #[test]
 fn a_plume_holds_what_its_source_gave() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let mut sim = SmokeSimulation::new(&device, &queue);
     let v = default_plume();
     let (source, size) = (v.sources[0], v.size);
@@ -314,7 +321,7 @@ fn a_plume_holds_what_its_source_gave() {
 /// rather than let the steps' commands fill its memory.
 #[test]
 fn steps_do_not_pile_up_on_the_gpu() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let mut sim = SmokeSimulation::new(&device, &queue);
     let mut v = default_plume();
     v.resolution = 128;
@@ -335,7 +342,7 @@ fn steps_do_not_pile_up_on_the_gpu() {
 
 #[test]
 fn the_default_plume_fades_before_the_lid() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let mut sim = SmokeSimulation::new(&device, &queue);
     let source = SmokeSource { position: Vec3::new(0.0, 0.0, 0.0), radius: 0.03, rate: 4.0, temperature: 1.0, velocity: Vec3::new(0.0, 0.15, 0.0) };
     let v = SmokeVolume::rising_from(source, 0.8, SmokeMotion::fluid());
@@ -380,7 +387,7 @@ fn the_default_plume_fades_before_the_lid() {
 
 #[test]
 fn the_curl_noise_velocity_is_divergence_free() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     // curlNoise and, as a control, the gradient of the potential's x (not divergence-free), on a
     // 32^3 lattice of spacing h (noise units)
     const N: u32 = 32;
@@ -443,7 +450,7 @@ fn the_curl_noise_velocity_is_divergence_free() {
 
 #[test]
 fn curl_noise_carries_the_gas_up_and_keeps_it() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let mut sim = SmokeSimulation::new(&device, &queue);
     // the plume's cells (0.83 cm): the default noise's eddies, 0.15 m, span about 18 of them
     let mut v = SmokeVolume::new(Vec3::new(0.3, 0.45, 0.3), Vec3::new(0.6, 0.9, 0.6), SmokeMotion::CurlNoise(CurlSettings { rise: 0.2, ..Default::default() }));
@@ -495,7 +502,7 @@ fn layers_room(motion: SmokeMotion) -> SmokeVolume {
 
 #[test]
 fn layers_fill_lies_in_horizontal_sheets() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let mut sim = SmokeSimulation::new(&device, &queue);
     let id = sim.add(layers_room(SmokeMotion::fluid()));
     let (cells, dims) = read_scalars(&device, &queue, &sim, id);
@@ -508,7 +515,7 @@ fn layers_fill_lies_in_horizontal_sheets() {
 
 #[test]
 fn layers_drift_on_fluid_and_do_not_dissipate() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let mut sim = SmokeSimulation::new(&device, &queue);
     let motion = fluid(|s| {
         (s.ambient_draft, s.draft_scale, s.weight, s.buoyancy) = (0.05, 1.5, 0.0, 0.0);
@@ -538,7 +545,7 @@ fn default_plume() -> SmokeVolume {
 
 #[test]
 fn the_mouse_still_stirs_after_a_long_run() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let run = |push: bool| {
         let mut sim = SmokeSimulation::new(&device, &queue);
         let v = default_plume();
@@ -580,7 +587,7 @@ fn the_mouse_still_stirs_after_a_long_run() {
 
 #[test]
 fn violent_stirring_stays_finite_and_capped() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let mut sim = SmokeSimulation::new(&device, &queue);
     let v = default_plume();
     let (center, size, dims) = (v.center, v.size, v.grid_dims());
@@ -605,7 +612,7 @@ fn violent_stirring_stays_finite_and_capped() {
 
 #[test]
 fn curl_pushes_leave_a_trail() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     let mut sim = SmokeSimulation::new(&device, &queue);
     let mut v = SmokeVolume::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.2, 0.6, 0.6), SmokeMotion::CurlNoise(CurlSettings { strength: 0.0, rise: 0.0, ..Default::default() }));
     v.resolution = 96;
@@ -629,7 +636,7 @@ fn curl_pushes_leave_a_trail() {
 /// rising steam back: the push only adds motion along itself.
 #[test]
 fn a_still_or_sideways_cursor_does_not_hold_the_steam_back() {
-    let Some((device, queue)) = gpu() else { return };
+    let Some((_turn, device, queue)) = gpu() else { return };
     // the mean rise round the plume's axis, and the steam's own rise (weighted by its density)
     // across the slab at the cursor's height
     let run = |mouse: Option<SmokeMouse>| -> (f32, f32) {
