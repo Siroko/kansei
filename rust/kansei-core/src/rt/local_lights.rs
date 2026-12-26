@@ -7,6 +7,7 @@ use crate::cameras::Camera;
 use crate::postprocessing::PostProcessingEffect;
 use crate::renderers::GBuffer;
 
+use super::drawn_view::DrawnView;
 use super::{RtBackend, RtGridHandle, RT_OPAQUE_WGSL};
 
 /// The lights that may reach one tile of 8 x 8 pixels; past it the rest are left out there (the
@@ -536,9 +537,7 @@ impl PostProcessingEffect for RtLocalLightsEffect {
             self.prev_view_proj = None;
         }
         self.last_camera_frame = Some(camera_frame);
-        let proj = camera.projection_matrix.to_glam();
-        let view = camera.view_matrix.to_glam();
-        let view_proj = proj * view;
+        let drawn = DrawnView::new(camera, self.prev_view_proj);
         let mut flags = 0;
         if self.prev_view_proj.is_some() {
             flags |= FLAG_HISTORY;
@@ -547,9 +546,9 @@ impl PostProcessingEffect for RtLocalLightsEffect {
             flags |= FLAG_ALL_SURFACES;
         }
         let base = ParamsGpu {
-            inv_proj: proj.inverse().to_cols_array(),
-            inv_view: view.inverse().to_cols_array(),
-            prev_view_proj: self.prev_view_proj.unwrap_or(view_proj).to_cols_array(),
+            inv_proj: drawn.inv_proj.to_cols_array(),
+            inv_view: drawn.inv_view.to_cols_array(),
+            prev_view_proj: drawn.prev_view_proj.to_cols_array(),
             full_size: [width as f32, height as f32],
             trace_size: [tw as f32, th as f32],
             frame: self.frame,
@@ -652,7 +651,7 @@ impl PostProcessingEffect for RtLocalLightsEffect {
         });
         pass(encoder, "RtLocalLights/Composite", &gpu.composite, &[&composite_group], (width.div_ceil(8), height.div_ceil(8)));
         self.frame = self.frame.wrapping_add(1);
-        self.prev_view_proj = Some(view_proj);
+        self.prev_view_proj = Some(camera.view_projection().to_glam());
     }
 
     fn resize(&mut self, _width: u32, _height: u32, _gbuffer: &GBuffer) {}

@@ -18,7 +18,7 @@
 struct LocalParams {
     invProj       : mat4x4f,
     invView       : mat4x4f,
-    prevViewProj  : mat4x4f,   // world -> last frame's clip space (unjittered)
+    prevViewProj  : mat4x4f,   // a point of this frame -> last frame's clip space (`DrawnView`)
     fullSize      : vec2f,
     traceSize     : vec2f,
     frame         : u32,

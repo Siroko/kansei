@@ -407,11 +407,11 @@ fn wide_sun(moves: bool, frames: usize, all: bool, set: impl Fn(&mut RtShadowsEf
 
 /// `wide_sun` under a box of `size` that comes `step` metres a frame (0: it stands there).
 fn under_a_box(size: GVec3, step: f32, frames: usize, all: bool, set: impl Fn(&mut RtShadowsEffect)) -> Option<Vec<f32>> {
-    under_a_box_at(size, step != 0.0, |left| 0.3 - step * left as f32, frames, all, set)
+    under_a_box_at(size, step != 0.0, |left| 0.3 - step * left as f32, frames, all, [0.0; 2], set)
 }
 
-/// `under_a_box`, the box at `x(frames left)`.
-fn under_a_box_at(size: GVec3, moves: bool, x: impl Fn(usize) -> f32, frames: usize, all: bool, set: impl Fn(&mut RtShadowsEffect)) -> Option<Vec<f32>> {
+/// `under_a_box`, the box at `x(frames left)`, the view drawn `jitter` pixels aside.
+fn under_a_box_at(size: GVec3, moves: bool, x: impl Fn(usize) -> f32, frames: usize, all: bool, jitter: [f32; 2], set: impl Fn(&mut RtShadowsEffect)) -> Option<Vec<f32>> {
     let mut renderer = renderer()?;
     renderer.enable_rt_grid(SceneRtGridOptions { grid: RtGridOptions { dims: [64, 32, 64], cell: 4.0 / 64.0, fixed_origin: Some(glam::Vec3::new(-2.0, -0.5, -2.0)), ..Default::default() }, ..Default::default() });
     let mut scene = Scene::new();
@@ -424,6 +424,7 @@ fn under_a_box_at(size: GVec3, moves: bool, x: impl Fn(usize) -> f32, frames: us
     scene.add(SceneNode::Light(Light::Directional(DirectionalLight::new(Vec3::new(SUN_DIR.x, SUN_DIR.y, SUN_DIR.z), Vec3::new(1.0, 1.0, 1.0), SUN))));
     let gbuffer = GBuffer::new(renderer.device(), W, H, 1);
     let mut camera = camera();
+    camera.jitter = [jitter[0] * 2.0 / W as f32, jitter[1] * 2.0 / H as f32];
     let output = renderer.device().create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
@@ -530,7 +531,7 @@ fn settled_light_keeps_its_picture_without_its_rays() {
     let bare = under_a_box(GVec3::splat(1e-3), 0.0, 4, false, with(1)).unwrap();
     let dark: Vec<usize> = dark.into_iter().filter(|&i| bare[i] > 0.98).collect();
     let there = |settled: u32, since: usize| {
-        let v = under_a_box_at(size, true, |left| if left < since { 0.3 } else { -1.2 }, 40, false, with(settled)).unwrap();
+        let v = under_a_box_at(size, true, |left| if left < since { 0.3 } else { -1.2 }, 40, false, [0.0; 2], with(settled)).unwrap();
         dark.iter().filter(|&&i| v[i] < 0.5).count() as f32 / dark.len() as f32
     };
     let (every, first, last) = (there(1, 1), there(4, 1), there(4, 5));
@@ -538,4 +539,26 @@ fn settled_light_keeps_its_picture_without_its_rays() {
     assert!(dark.len() > 100 && every > 0.95, "every ray shows it at once ({every})");
     assert!(first < 0.8, "with a quarter some blocks had no rays that frame ({first})");
     assert!(last > 0.98, "and it is whole once each had its turn ({last})");
+}
+
+/// A floor is as light in a frame drawn half a pixel aside (`TemporalAAEffect`'s jitter) as in one that
+/// isn't: its rays start off the floor itself, not off where its pixels would be without the jitter, which
+/// is under it by more than a ray's start is over it.
+#[test]
+fn a_floor_doesnt_shadow_itself_whatever_the_jitter() {
+    for half in [false, true] {
+        let set = |e: &mut RtShadowsEffect| (e.sun_angle, e.half_resolution, e.iterations) = (0.00465, half, 0);
+        let bare = |jitter: [f32; 2]| under_a_box_at(GVec3::splat(1e-3), false, |_| 0.3, 1, false, jitter, set);
+        let Some(steady) = bare([0.0; 2]) else { return eprintln!("no GPU adapter: skipping") };
+        // (two pixels and more inside the floor: its edge is another one's pixel when the view moves)
+        let (w, h) = (W as usize, H as usize);
+        let floor: Vec<usize> = (0..steady.len()).filter(|&i| (2..w - 2).contains(&(i % w)) && (2..h - 2).contains(&(i / w)) && (0..25).all(|k| steady[i + (k / 5) * w + k % 5 - 2 * w - 2] > 0.98)).collect();
+        assert!(floor.len() > 5000, "the view shows the floor ({} pixels)", floor.len());
+        for jitter in [[0.45, 0.45], [-0.45, 0.45], [0.45, -0.45], [-0.45, -0.45]] {
+            let v = bare(jitter).unwrap();
+            let dark = floor.iter().filter(|&&i| v[i] < 0.98).count();
+            eprintln!("half resolution {half}, {jitter:?} pixels aside: {dark} of {} pixels of the floor shadowed", floor.len());
+            assert_eq!(dark, 0, "{jitter:?} pixels aside");
+        }
+    }
 }
