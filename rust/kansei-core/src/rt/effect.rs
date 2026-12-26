@@ -371,7 +371,8 @@ pub struct RtGlass {
     pub reflections_in_trace: bool,
     /// Trace half the glass pixels a frame (a checkerboard, flipped each frame), the others from
     /// the traced ones beside them on the same surface: half the glass pass where glass fills much
-    /// of the screen, a little softer (TAA brings back the rest).
+    /// of the screen, a little softer (TAA brings back the rest). Its shader is compiled with the first
+    /// frame drawn so: an effect that never asks for it doesn't pay.
     pub checkerboard: bool,
 }
 
@@ -428,6 +429,12 @@ pub(crate) struct RtReflectParamsGpu {
     _pad: [u32; 2],
 }
 
+fn compute_pipeline(device: &wgpu::Device, label: &str, code: String, entry: &str, layouts: &[&wgpu::BindGroupLayout]) -> wgpu::ComputePipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(code.into()) });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &layouts.iter().copied().map(Some).collect::<Vec<_>>(), immediate_size: 0 });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(label), layout: Some(&pl), module: &module, entry_point: Some(entry), compilation_options: Default::default(), cache: None })
+}
+
 enum Source {
     Clipmap { uniform: wgpu::Buffer, levels: Vec<wgpu::TextureView>, sampler: wgpu::Sampler },
     Volume { view: wgpu::TextureView, anisotropic: Option<Vec<wgpu::TextureView>>, uniform: wgpu::Buffer, sampler: wgpu::Sampler },
@@ -451,7 +458,8 @@ struct Gpu {
     resolve_bgl: wgpu::BindGroupLayout,
     trace: wgpu::ComputePipeline,
     glass: wgpu::ComputePipeline,
-    glass_checker: wgpu::ComputePipeline,
+    /// made with the first frame that asks for it (`RtGlass::checkerboard`)
+    glass_checker: Option<wgpu::ComputePipeline>,
     resolve: wgpu::ComputePipeline,
     no_sky: wgpu::Buffer,
     /// no environment cubemap (`set_environment_map`): black, never read
@@ -753,6 +761,11 @@ impl RtReflectionsEffect {
         self.stats
     }
 
+    /// `kansei_rt_covered`, then `kansei_rt_hit_albedo`: the options', or the defaults.
+    fn surface_wgsl(&self) -> String {
+        format!("{}{}", self.covered_wgsl.as_deref().unwrap_or(DEFAULT_COVERED_WGSL), self.albedo_wgsl.as_deref().unwrap_or(TEXTURED_HIT_ALBEDO_WGSL))
+    }
+
     fn init_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let compute = wgpu::ShaderStages::COMPUTE;
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: compute, ty, count: None };
@@ -785,20 +798,10 @@ impl RtReflectionsEffect {
                 entry(9, filtering),
             ],
         );
-        let pipeline_at = |label: &str, code: String, entry: &str, layouts: &[&wgpu::BindGroupLayout]| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(code.into()) });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &layouts.iter().copied().map(Some).collect::<Vec<_>>(), immediate_size: 0 });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(label), layout: Some(&pl), module: &module, entry_point: Some(entry), compilation_options: Default::default(), cache: None })
-        };
-        let pipeline = |label: &str, code: String, layouts: &[&wgpu::BindGroupLayout]| pipeline_at(label, code, "main", layouts);
-        let covered = format!(
-            "{}{}",
-            self.covered_wgsl.as_deref().unwrap_or(DEFAULT_COVERED_WGSL),
-            self.albedo_wgsl.as_deref().unwrap_or(TEXTURED_HIT_ALBEDO_WGSL)
-        );
+        let pipeline = |label: &str, code: String, layouts: &[&wgpu::BindGroupLayout]| compute_pipeline(device, label, code, "main", layouts);
+        let covered = self.surface_wgsl();
         let trace = pipeline("RtReflections/Trace", trace_wgsl(clipmap, backend, &covered), &[&trace_bgl, &grid_bgl]);
         let glass = pipeline("RtReflections/Glass", glass_wgsl(clipmap, backend, &covered), &[&glass_bgl, &grid_bgl]);
-        let glass_checker = pipeline_at("RtReflections/GlassChecker", glass_wgsl(clipmap, backend, &covered), "main_checker", &[&glass_bgl, &grid_bgl]);
         let resolve = pipeline("RtReflections/Resolve", resolve_wgsl(), &[&resolve_bgl]);
         use wgpu::util::DeviceExt;
         let white = device
@@ -858,7 +861,7 @@ impl RtReflectionsEffect {
             resolve_bgl,
             trace,
             glass,
-            glass_checker,
+            glass_checker: None,
             resolve,
             no_sky: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("RtReflections/NoSky"), contents: &[0u8; 256], usage: wgpu::BufferUsages::UNIFORM }),
             no_environment: device
@@ -930,7 +933,12 @@ impl PostProcessingEffect for RtReflectionsEffect {
         self.poll_stats(device);
         let downscale = self.resolution.downscale();
         let (tw, th) = (width.div_ceil(downscale), height.div_ceil(downscale));
+        let checker = self.glass.is_some_and(|g| g.checkerboard);
+        let checker_code = (checker && self.gpu.as_ref().unwrap().glass_checker.is_none()).then(|| glass_wgsl(matches!(self.source, Source::Clipmap { .. }), self.grid.backend(), &self.surface_wgsl()));
         let gpu = self.gpu.as_mut().unwrap();
+        if let Some(code) = checker_code {
+            gpu.glass_checker = Some(compute_pipeline(device, "RtReflections/GlassChecker", code, "main_checker", &[&gpu.glass_bgl, &gpu.grid_bgl]));
+        }
         if gpu.targets.as_ref().is_none_or(|t| t.size != (width, height)) {
             let texture = |label, w, h| {
                 device
@@ -1113,8 +1121,7 @@ impl PostProcessingEffect for RtReflectionsEffect {
             let stamp = crate::profiling::gpu_pass("Rt/Glass");
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("Rt/Glass"), timestamp_writes: stamp.as_ref().map(crate::profiling::PassStamp::compute) });
             // (the checkerboard's workgroups cover 16 x 8 pixels)
-            let checker = self.glass.is_some_and(|g| g.checkerboard);
-            pass.set_pipeline(if checker { &gpu.glass_checker } else { &gpu.glass });
+            pass.set_pipeline(gpu.glass_checker.as_ref().filter(|_| checker).unwrap_or(&gpu.glass));
             pass.set_bind_group(0, glass_group, &[]);
             pass.set_bind_group(1, &gpu.grid_group.as_ref().unwrap().2, &[]);
             pass.dispatch_workgroups(width.div_ceil(if checker { 16 } else { 8 }), height.div_ceil(8), 1);
