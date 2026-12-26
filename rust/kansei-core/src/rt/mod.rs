@@ -360,7 +360,7 @@ mod tests {
             assert_eq!(struct_span(&photons, "KanseiRtGrid"), std::mem::size_of::<RtGridGpu>());
         }
         let resolve = validate("caustics resolve", &super::caustics::resolve_wgsl());
-        check(&resolve, &["KanseiRtCausticTile", "KanseiRtCaustics", "CompositeParams"]);
+        check(&resolve, &["KanseiRtCausticTile", "KanseiRtCaustics", "CompositeLight", "CompositeParams"]);
         // the lookup as a pass that lights surfaces itself reads it
         validate(
             "caustics lookup",

@@ -51,6 +51,7 @@ struct CausticsParams {
 // color its intensity, cd; emitterX, emitterY a disk's radius along two tangents (1) or a
 // rectangle's half sides (2)). `tile` the caster's, `layer` the light's added light's at it (the
 // light it takes away the next), `seed` its jitter, `bias` how far rays leave a surface (m).
+// `side` photons along e1 by `rows` along e2.
 struct CausticTask {
     origin   : vec3f,
     kind     : u32,
@@ -78,6 +79,7 @@ struct CausticTask {
     // 1: the light passing straight on is not taken away (TASK_ADD_ONLY); 2: its glass's
     // horizontal faces carry the water's ripples (TASK_RIPPLED, kansei_water_ripples)
     flags    : u32,
+    rows     : u32,
 }
 
 // a tile's texel weight in fixed point
@@ -135,21 +137,26 @@ fn inCaster(p: vec3f) -> bool {
 }
 
 // Splat irradiance (lux: flux over a texel's area, times the receiver's n.y) at p into `tile`'s
-// `layer`, a tent of `radius` metres (at least a texel and a half, at most `splatTexels` texels).
-fn deposit(tile: u32, layer: u32, p: vec3f, flux: vec3f, radius: f32) {
+// `layer`, a tent of `radius` metres (at least two texels, at most `splatTexels`), `wider` times as
+// wide.
+fn deposit(tile: u32, layer: u32, p: vec3f, flux: vec3f, radius: f32, wider: f32) {
     let t = caustics.tiles[tile];
     let texel = t.size.x / f32(t.dims.x);
     let c = (p.xz - t.min) / texel - 0.5;
-    let r = clamp(radius / texel, 2.0, max(cp.splatTexels, 2.0));
+    let r = clamp(radius / texel, 2.0, max(cp.splatTexels, 2.0)) * wider;
     let k = i32(ceil(r));
     let base = vec2i(round(c));
     if (any(base + k < vec2i(0)) || any(base - k >= vec2i(t.dims))) {
         return;
     }
-    var sum = 0.0;
-    for (var y = -k; y <= k; y++) {
-        for (var x = -k; x <= k; x++) {
-            sum += max(1.0 - length(vec2f(base + vec2i(x, y)) - c) / r, 0.0);
+    // (a wide tent's sum is its cone's volume)
+    var sum = 1.0471976 * r * r;
+    if (r < 4.0) {
+        sum = 0.0;
+        for (var y = -k; y <= k; y++) {
+            for (var x = -k; x <= k; x++) {
+                sum += max(1.0 - length(vec2f(base + vec2i(x, y)) - c) / r, 0.0);
+            }
         }
     }
     if (sum <= 0.0) {
@@ -190,11 +197,13 @@ fn photons(@builtin(global_invocation_id) gid : vec3u, @builtin(num_workgroups) 
     }
     let task = tasks[lo];
     let local = id - task.first;
-    if (local >= task.side * task.side) { return; }
+    if (local >= task.side * task.rows) { return; }
     let tile = caustics.tiles[task.tile];
     let i = local % task.side;
     let j = local / task.side;
-    let xi = hash4(i, j, task.seed, task.light);
+    // the photon's place in its cell: anywhere, for a tile that averages its frames; near the
+    // middle in a tile's first frame (every frame of a moving caster's), where it would only be noise
+    let xi = mix(vec4f(0.5), hash4(i, j, task.seed, task.light), select(1.0, 0.25, task.seed == 0u));
     let u = task.u0 + (f32(i) + xi.x) * task.du;
     let v = task.v0 + (f32(j) + xi.y) * task.dv;
     // the photon from the emitter's centre through its cell (the sun's along its axis), and the
@@ -296,7 +305,9 @@ fn photons(@builtin(global_invocation_id) gid : vec3u, @builtin(num_workgroups) 
     if (straight.found && straight.normal.y > 0.2 && (task.flags & 1u) == 0u) {
         let p = h0 + d * straight.t;
         if (!inCaster(p)) {
-            deposit(task.tile, task.layer + 1u, p, -flux * straight.normal.y, apart + spread * (first.t + straight.t));
+            // (further apart the lower the light: along its slant)
+            let slant = 1.0 / sqrt(max(abs(d.y), 0.05));
+            deposit(task.tile, task.layer + 1u, p, -flux * straight.normal.y, (apart + spread * (first.t + straight.t)) * slant, 1.0);
         }
     }
     if (!reaches) { return; }
@@ -309,6 +320,8 @@ fn photons(@builtin(global_invocation_id) gid : vec3u, @builtin(num_workgroups) 
     var depth = 0u;
     var absorbs = array<vec3f, 2>(vec3f(0.0), vec3f(0.0));
     var travelled = 0.0;
+    // one of 1 / chance photons that were as likely to be reflected as this one was
+    var chance = 1.0;
     for (var n = 0u; n < cp.interfaces; n++) {
         if (n > 0u) {
             hit = kansei_rt_trace(origin, dir, 0.0, cp.maxDistance, KANSEI_RT_SOLID | KANSEI_RT_GLASS_HITS);
@@ -328,7 +341,10 @@ fn photons(@builtin(global_invocation_id) gid : vec3u, @builtin(num_workgroups) 
             let at = select(h, origin, through);
             if (hit.normal.y > 0.2 && !inCaster(at)) {
                 let far = select(travelled, travelled - hit.t, through);
-                deposit(task.tile, task.layer, at, flux * throughput * hit.normal.y * cp.focusGain, (apart + spread * far) * cp.focusSharpen);
+                // (a rare reflection carries the light of those that weren't: over as much more
+                // of the tile, a glow and not a dot)
+                let wider = min(1.0 / sqrt(chance), 2.5);
+                deposit(task.tile, task.layer, at, flux * throughput * hit.normal.y * cp.focusGain, (apart + spread * far) * cp.focusSharpen, wider);
             }
             return;
         }
@@ -347,6 +363,7 @@ fn photons(@builtin(global_invocation_id) gid : vec3u, @builtin(num_workgroups) 
         let refracted = refract(dir, m, etaI / etaT);
         // reflected with Fresnel's probability (always past the critical angle)
         if (f >= 1.0 || dot(refracted, refracted) < 0.5 || hash4(i ^ (n << 16u), j, task.seed, task.light + 101u).x < f) {
+            chance *= clamp(f, 0.01, 1.0);
             dir = reflect(dir, m);
             origin = h + hit.normal * task.bias;
             continue;
