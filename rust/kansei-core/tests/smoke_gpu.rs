@@ -274,6 +274,42 @@ fn the_fluid_neither_makes_nor_loses_gas() {
     }
 }
 
+/// A plume holds what its source gave it, less what dissipated.
+#[test]
+fn a_plume_holds_what_its_source_gave() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut sim = SmokeSimulation::new(&device, &queue);
+    let v = default_plume();
+    let (source, size) = (v.sources[0], v.size);
+    let kept = (-v.look.dissipation / 60.0).exp();
+    // what a step adds: the source's weight (its shader's) over the cells' centres
+    let dims = v.grid_dims();
+    let mut weight = 0.0;
+    for z in 0..dims[2] {
+        for y in 0..dims[1] {
+            for x in 0..dims[0] {
+                let at = |i: u32, n: u32| (i as f32 + 0.5) / n as f32;
+                let p = v.to_world(Vec3::new(at(x, dims[0]), at(y, dims[1]), at(z, dims[2])));
+                let r = ((p - source.position).length() / source.radius).min(1.0);
+                weight += (1.0 - r * r) * (1.0 - r * r);
+            }
+        }
+    }
+    let id = sim.add(v);
+    let start = { let (cells, dims) = read_scalars(&device, &queue, &sim, id); mass_and_com(&cells, dims, size).0 };
+    let mut want = start;
+    for k in 1..=900 {
+        sim.step(1.0 / 60.0, &SmokeMouse::NONE);
+        want = (want + source.rate / 60.0 * weight) * kept;
+        if k % 100 == 0 {
+            let (cells, dims) = read_scalars(&device, &queue, &sim, id);
+            let mass = mass_and_com(&cells, dims, size).0;
+            eprintln!("step {k}: mass {mass}, {want} given and left ({:+.2} %)", (mass / want - 1.0) * 100.0);
+            assert!((mass / want - 1.0).abs() < 0.01, "step {k}: {mass} against {want}");
+        }
+    }
+}
+
 /// Stepped without drawing, far faster than the GPU runs the steps, the simulation waits for it
 /// rather than let the steps' commands fill its memory.
 #[test]
