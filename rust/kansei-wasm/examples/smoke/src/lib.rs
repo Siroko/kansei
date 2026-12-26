@@ -45,9 +45,11 @@ const FOG_ANISOTROPY: f32 = 0.35;
 /// The bright day seen through the window (radiance).
 const DAYLIGHT: [f32; 3] = [2.6, 2.8, 3.2];
 
-/// The steam: its source (the cup's rim, a gentle lift), and how densely it reads.
+/// The steam: its source (the cup's rim, a gentle lift), and how densely it reads (the Fluid
+/// level's thins more as it curls).
 const STEAM_RATE: f32 = 6.0;
 const STEAM_DENSITY: f32 = 20.0;
+const FLUID_STEAM_DENSITY: f32 = 32.0;
 /// The hanging layers' look: thin haze, not steam.
 const LAYERS_DENSITY: f32 = 0.5;
 /// The mouse's stir: its push per unit of the cursor's speed, and its reach round the ray (m).
@@ -157,6 +159,11 @@ impl Level {
         }
     }
 
+    /// How densely the steam reads at this level.
+    fn steam_density(self) -> f32 {
+        if self == Level::Fluid { FLUID_STEAM_DENSITY } else { STEAM_DENSITY }
+    }
+
     /// The hanging layers' motion at this level: they don't rise or fall; on Fluid a weak,
     /// large-scale ambient draft keeps them drifting (a slow curl-noise force, not a wind that
     /// would pile them against a wall); on Curl noise, eddies a metre and a half across, which
@@ -174,7 +181,7 @@ impl Level {
 fn plume(resolution: u32, level: Level) -> SmokeVolume {
     let mut v = SmokeVolume::rising_from(steam_source(), 0.8, level.plume());
     v.resolution = resolution;
-    v.look.density_scale = STEAM_DENSITY;
+    v.look.density_scale = level.steam_density();
     v
 }
 
@@ -275,11 +282,11 @@ impl State {
         }
     }
 
-    /// The volumes' look and sources after a change of density or steam.
+    /// The volumes' look and sources after a change of level, density or steam.
     fn apply_look(&mut self) {
-        let (density, steam) = (self.density, self.steam);
+        let (density, steam, steam_density) = (self.density, self.steam, self.level.steam_density());
         let plume = self.smoke.volume_mut(self.plume);
-        plume.look.density_scale = STEAM_DENSITY * density;
+        plume.look.density_scale = steam_density * density;
         plume.sources[0].rate = if steam { STEAM_RATE } else { 0.0 };
         self.smoke.volume_mut(self.layers).look.density_scale = LAYERS_DENSITY * density;
         // what the fog reads follows now, not at the next step
@@ -315,6 +322,7 @@ impl State {
                 self.level = Level::from_index(value.max(0.0).round() as u32);
                 self.smoke.set_motion(self.plume, self.level.plume());
                 self.smoke.set_motion(self.layers, self.level.layers());
+                self.apply_look();
             }
             "steam" => {
                 self.steam = value != 0.0;
