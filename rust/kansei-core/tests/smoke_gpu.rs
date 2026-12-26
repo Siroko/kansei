@@ -242,7 +242,34 @@ fn the_gas_stays_finite_and_in_its_box() {
     let (mass, _) = mass_and_com(&cells, dims, size);
     eprintln!("density {min}..{max} (was ..{max0}), mass {mass0} -> {mass}");
     assert!(all_finite && min >= 0.0 && max <= max0 * 1.001, "density {min}..{max}, was ..{max0}");
-    assert!((mass / mass0 - 1.0).abs() < 0.10, "mass {mass0} -> {mass}");
+    assert!((mass / mass0 - 1.0).abs() < 0.01, "mass {mass0} -> {mass}");
+}
+
+/// With no dissipation the box keeps its gas wherever it swirls: a hot ball let go in its middle,
+/// off to a side, larger, and near a corner, where the advection alone makes two thirds more.
+#[test]
+fn the_fluid_neither_makes_nor_loses_gas() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut sim = SmokeSimulation::new(&device, &queue);
+    let balls = [(Vec3::new(0.5, 0.3, 0.5), 0.15), (Vec3::new(0.42, 0.3, 0.55), 0.15), (Vec3::new(0.5, 0.35, 0.5), 0.22), (Vec3::new(0.25, 0.25, 0.3), 0.12)];
+    let ids = balls.map(|(center, radius)| {
+        let mut v = hot_blob(0.0);
+        v.fill = SmokeFill::Sphere { center, radius, density: 1.0, temperature: 1.0 };
+        sim.add(v)
+    });
+    let mass = |sim: &SmokeSimulation, id| {
+        let (cells, dims) = read_scalars(&device, &queue, sim, id);
+        mass_and_com(&cells, dims, sim.volume(id).size).0
+    };
+    let first = ids.map(|id| mass(&sim, id));
+    for k in 1..=600 {
+        sim.step(1.0 / 60.0, &SmokeMouse::NONE);
+        if k % 100 == 0 {
+            let drift: Vec<f32> = ids.iter().zip(first).map(|(&id, first)| mass(&sim, id) / first - 1.0).collect();
+            eprintln!("step {k}: the gas's mass drifted by {drift:?}");
+            assert!(drift.iter().all(|d| d.abs() < 0.01), "step {k}: {drift:?}");
+        }
+    }
 }
 
 #[test]
@@ -438,7 +465,7 @@ fn layers_drift_on_fluid_and_do_not_dissipate() {
     let l1: f32 = before.iter().map(|c| c[0].abs()).sum();
     let change: f32 = before.iter().zip(&after).map(|(a, b)| (a[0] - b[0]).abs()).sum();
     eprintln!("mass {mass0} -> {mass}, L1 change {} of L1", change / l1);
-    assert!((mass / mass0 - 1.0).abs() < 0.05, "mass {mass0} -> {mass}");
+    assert!((mass / mass0 - 1.0).abs() < 0.01, "mass {mass0} -> {mass}");
     assert!(change > 0.05 * l1, "the layers barely moved: {}", change / l1);
 }
 

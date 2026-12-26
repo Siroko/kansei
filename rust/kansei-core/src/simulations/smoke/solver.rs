@@ -17,6 +17,7 @@ enum B {
     Pressure = 6,
     Divergence = 7,
     ScalarOut = 8,
+    Tallies = 9,
 }
 
 struct Stage {
@@ -30,6 +31,9 @@ pub(crate) struct Solver {
     advect_velocity: Stage,
     advect_forward: Stage,
     advect_correct: Stage,
+    tally: Stage,
+    settle: Stage,
+    conserve: Stage,
     vorticity: Stage,
     forces: Stage,
     divergence: Stage,
@@ -60,6 +64,7 @@ impl Solver {
                         B::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         B::Velocity | B::Scalars | B::Aux => wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
                         B::Pressure | B::Divergence => wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false },
+                        B::Tallies => wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
                         B::VectorOut => wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba16Float, view_dimension: wgpu::TextureViewDimension::D3 },
                         B::ScalarOut => wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::R32Float, view_dimension: wgpu::TextureViewDimension::D3 },
                     };
@@ -85,6 +90,9 @@ impl Solver {
             advect_velocity: stage("advectVelocity", &[Step, Sampler, Velocity, VectorOut]),
             advect_forward: stage("advectScalarsForward", &[Step, Sampler, Velocity, Scalars, VectorOut]),
             advect_correct: stage("advectScalarsCorrect", &[Step, Sampler, Velocity, Scalars, Aux, VectorOut]),
+            tally: stage("tally", &[Step, Scalars, Aux, Tallies]),
+            settle: stage("settle", &[Step, Tallies]),
+            conserve: stage("conserve", &[Step, Scalars, VectorOut, Tallies]),
             vorticity: stage("vorticity", &[Step, Velocity, VectorOut]),
             forces: stage("forces", &[Step, Velocity, Scalars, Aux, VectorOut]),
             divergence: stage("divergence", &[Step, Velocity, ScalarOut]),
@@ -119,8 +127,9 @@ impl Solver {
             pressure: Option<&'a wgpu::TextureView>,
             divergence: Option<&'a wgpu::TextureView>,
             scalar_out: Option<&'a wgpu::TextureView>,
+            tallies: Option<&'a wgpu::Buffer>,
         }
-        let none = Io { velocity: None, scalars: None, aux: None, vector_out: None, pressure: None, divergence: None, scalar_out: None };
+        let none = Io { velocity: None, scalars: None, aux: None, vector_out: None, pressure: None, divergence: None, scalar_out: None, tallies: None };
         let bind = |stage: &Stage, io: Io| -> wgpu::BindGroup {
             let entries: Vec<_> = stage
                 .bindings
@@ -136,24 +145,27 @@ impl Solver {
                         B::Pressure => wgpu::BindingResource::TextureView(io.pressure.expect("pressure")),
                         B::Divergence => wgpu::BindingResource::TextureView(io.divergence.expect("divergence")),
                         B::ScalarOut => wgpu::BindingResource::TextureView(io.scalar_out.expect("scalar out")),
+                        B::Tallies => io.tallies.expect("tallies").as_entire_binding(),
                     };
                     wgpu::BindGroupEntry { binding: *b as u32, resource }
                 })
                 .collect();
             self.cache.get(device, &wgpu::BindGroupDescriptor { label: Some("Smoke/StageBG"), layout: &stage.bgl, entries: &entries })
         };
-        let run = |pass: &mut wgpu::ComputePass, stage: &Stage, bg: &wgpu::BindGroup| {
+        let run_over = |pass: &mut wgpu::ComputePass, stage: &Stage, bg: &wgpu::BindGroup, (x, y, z): (u32, u32, u32)| {
             pass.set_pipeline(&stage.pipeline);
             pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+            pass.dispatch_workgroups(x, y, z);
         };
+        let run = |pass: &mut wgpu::ComputePass, stage: &Stage, bg: &wgpu::BindGroup| run_over(pass, stage, bg, groups);
         let begin = |encoder: &'_ mut wgpu::CommandEncoder, label: &'static str| -> (wgpu::ComputePass<'static>, Option<crate::profiling::PassStamp>) {
             let stamp = crate::profiling::gpu_pass(label);
             let pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: stamp.as_ref().map(crate::profiling::PassStamp::compute) }).forget_lifetime();
             (pass, stamp)
         };
 
-        // the scalars: a -> b (sources) -> c (forward) -> a (corrected)
+        // the scalars: a -> b (sources) -> c (forward) -> a (corrected), and on Fluid -> b (its
+        // mass put right)
         let a = grids.current;
         let (b, c) = ((a + 1) % 3, (a + 2) % 3);
         let s = &grids.scalars;
@@ -171,6 +183,13 @@ impl Solver {
             let vel = vel_in.as_ref();
             run(&mut pass, &self.advect_forward, &bind(&self.advect_forward, Io { velocity: vel, scalars: Some(&s[b].view), vector_out: Some(&s[c].view), ..none }));
             run(&mut pass, &self.advect_correct, &bind(&self.advect_correct, Io { velocity: vel, scalars: Some(&s[b].view), aux: Some(&s[c].view), vector_out: Some(&s[a].view), ..none }));
+            if let Some(f) = &grids.fluid {
+                let tallies = Some(&f.tallies);
+                let blocks = (w.div_ceil(16), h.div_ceil(16), d.div_ceil(16));
+                run_over(&mut pass, &self.tally, &bind(&self.tally, Io { scalars: Some(&s[a].view), aux: Some(&s[b].view), tallies, ..none }), blocks);
+                run_over(&mut pass, &self.settle, &bind(&self.settle, Io { tallies, ..none }), (1, 1, 1));
+                run(&mut pass, &self.conserve, &bind(&self.conserve, Io { scalars: Some(&s[a].view), vector_out: Some(&s[b].view), tallies, ..none }));
+            }
         }
         let Some(f) = grids.fluid.as_mut() else { return };
         // the velocity: c -> n (advected) -> c (forces) -> n (projected)
@@ -178,7 +197,7 @@ impl Solver {
         {
             let (mut pass, _stamp) = begin(encoder, "Smoke/Forces");
             run(&mut pass, &self.vorticity, &bind(&self.vorticity, Io { velocity: Some(vn), vector_out: Some(&f.vorticity.view), ..none }));
-            run(&mut pass, &self.forces, &bind(&self.forces, Io { velocity: Some(vn), scalars: Some(&s[a].view), aux: Some(&f.vorticity.view), vector_out: Some(vc), ..none }));
+            run(&mut pass, &self.forces, &bind(&self.forces, Io { velocity: Some(vn), scalars: Some(&s[b].view), aux: Some(&f.vorticity.view), vector_out: Some(vc), ..none }));
         }
         {
             let (mut pass, _stamp) = begin(encoder, "Smoke/Pressure");
@@ -196,5 +215,6 @@ impl Solver {
             f.pressure_current = p;
         }
         f.current = 1 - f.current;
+        grids.current = b;
     }
 }

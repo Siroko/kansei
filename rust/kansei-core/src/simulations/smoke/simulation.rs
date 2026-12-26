@@ -101,6 +101,9 @@ pub(crate) struct FluidGrids {
     pub(crate) pressure_current: usize,
     pub(crate) divergence: Grid3,
     pub(crate) vorticity: Grid3,
+    /// The gas's mass and room by blocks of 4 cells a side, a `vec4f` each, after `settle`'s
+    /// result (`tally` in smoke_solver.wgsl).
+    pub(crate) tallies: wgpu::Buffer,
 }
 
 /// A volume's grids (Curl noise and Fluid).
@@ -127,6 +130,12 @@ impl Grids {
                 pressure_current: 0,
                 divergence: Grid3::new(device, "Smoke/Divergence", dims, scalar),
                 vorticity: Grid3::new(device, "Smoke/Vorticity", dims, vector),
+                tallies: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Smoke/Tallies"),
+                    size: (1 + dims.iter().map(|n| u64::from(n.div_ceil(4))).product::<u64>()) * 16,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }),
             }),
         }
     }
@@ -150,6 +159,7 @@ impl Drop for Grids {
             for g in f.velocity.iter().chain(&f.pressure).chain([&f.divergence, &f.vorticity]) {
                 g.texture.destroy();
             }
+            f.tallies.destroy();
         }
     }
 }

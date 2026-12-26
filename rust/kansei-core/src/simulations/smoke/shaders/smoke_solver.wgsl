@@ -1,6 +1,7 @@
 // The smoke's Curl noise and Fluid levels (SmokeSimulation::step), appended to smoke_common.wgsl.
 // One entry point per stage; each reads its inputs as textures and writes one storage texture
-// (WebGPU has no read-write storage textures by default), so the grids ping-pong.
+// (WebGPU has no read-write storage textures by default), so the grids ping-pong; the sums over
+// a grid (tally, settle) go through a storage buffer.
 //
 // Coordinates are in cells: cell (i, j, k) spans [i, i + 1] x [j, j + 1] x [k, k + 1], its centre
 // at (i + 0.5, j + 0.5, k + 0.5). The velocity grid is a MAC grid (Fedkiw, Stam and Jensen 2001):
@@ -14,6 +15,7 @@
 //   advectScalarsForward:   MacCormack's forward step (b -> c)
 //   advectScalarsCorrect:   its backward step and correction, Selle et al. 2008's clamp, and the
 //                           dissipation and cooling (b, c -> a)
+//   tally, settle, conserve: the advection's error in the gas's mass, put right (a -> b)
 //   vorticity, forces:      vorticity confinement, buoyancy, the sources' velocity, the mouse
 //                           (v1 -> v0)
 //   divergence, jacobi xN, project: the pressure projection with closed walls, and the speed
@@ -31,6 +33,7 @@
 @group(0) @binding(6) var pressureIn : texture_3d<f32>;
 @group(0) @binding(7) var divergenceIn : texture_3d<f32>;
 @group(0) @binding(8) var scalarOut : texture_storage_3d<r32float, write>;
+@group(0) @binding(9) var<storage, read_write> tallies : array<vec4f>;   // [0] settle's result, then tally's blocks
 
 fn dimsF() -> vec3f {
     return vec3f(st.volume.dims);
@@ -103,6 +106,18 @@ fn inGrid(gid: vec3u) -> bool {
     return all(gid < st.volume.dims);
 }
 
+// The nearest 16-bit float to each component (to even; the exponent carries by itself). A store
+// into an rgba16float texture may round either way, and GPUs do cut toward zero: every step then
+// takes part of the last digit from every cell, a tenth of a hanging smoke's gas in 300 steps.
+fn nearestHalf(v: vec4f) -> vec4f {
+    let bits = bitcast<vec4u>(v);
+    return bitcast<vec4f>((bits + 0x0fffu + ((bits >> vec4u(13u)) & vec4u(1u))) & vec4u(0xffffe000u));
+}
+
+fn storeVector(gid: vec3u, v: vec4f) {
+    textureStore(vectorOut, gid, nearestHalf(v));
+}
+
 // ── sources ──
 
 @compute @workgroup_size(4, 4, 4)
@@ -118,7 +133,7 @@ fn sources(@builtin(global_invocation_id) gid : vec3u) {
         s.x += src.rate * st.dt * w;
         s.y = mix(s.y, st.sourceTemperature[i], w * relax);
     }
-    textureStore(vectorOut, gid, s);
+    storeVector(gid, s);
 }
 
 // ── advection ──
@@ -134,14 +149,14 @@ fn advectVelocity(@builtin(global_invocation_id) gid : vec3u) {
     if (gid.x == 0u) { u = 0.0; }
     if (gid.y == 0u) { v = 0.0; }
     if (gid.z == 0u) { w = 0.0; }
-    textureStore(vectorOut, gid, vec4f(u, v, w, 0.0));
+    storeVector(gid, vec4f(u, v, w, 0.0));
 }
 
 @compute @workgroup_size(4, 4, 4)
 fn advectScalarsForward(@builtin(global_invocation_id) gid : vec3u) {
     if (!inGrid(gid)) { return; }
     let c = vec3f(gid) + 0.5;
-    textureStore(vectorOut, gid, scalarsAt(scalarsIn, backtrace(c)));
+    storeVector(gid, scalarsAt(scalarsIn, backtrace(c)));
 }
 
 @compute @workgroup_size(4, 4, 4)
@@ -167,9 +182,83 @@ fn advectScalarsCorrect(@builtin(global_invocation_id) gid : vec3u) {
         hi = max(hi, v);
     }
     s = clamp(s, lo, hi);
-    s.x *= exp(-st.volume.dissipation * st.dt);
+    let kept = exp(-st.volume.dissipation * st.dt);
+    s.x = max(s.x, 0.0) * kept;
     s.y *= exp(-st.cooling * st.dt);
-    textureStore(vectorOut, gid, vec4f(max(s.x, 0.0), s.y, 0.0, 0.0));
+    // on Fluid, the density's room to its limits either way (conserve)
+    var room = vec2f(0.0);
+    if (st.volume.motion == SMOKE_FLUID) { room = max(vec2f(hi.x * kept - s.x, s.x - lo.x * kept), vec2f(0.0)); }
+    storeVector(gid, vec4f(s.xy, room));
+}
+
+// ── the gas's mass ──
+
+// Advection by looking back samples the gas, it doesn't move it: nothing makes every cell's gas
+// be sampled once, and where the flow turns within a few cells (a vortex ring, a corner) it is
+// sampled more often or less, whatever the time step, the tracing or the projection. In a closed
+// box the gas's mass so drifts by tens of percents in ten seconds. As in Priestley 1993 ("A
+// Quasi-Conservative Version of the Semi-Lagrangian Advection Scheme") and Bermejo and Conde 2002
+// ("A Conservative Quasi-Monotone Semi-Lagrangian Scheme"), a step's error is given back where
+// the scheme had a choice: each cell moves toward one of the limits it was clamped to, all by the
+// same share of their room, so no cell leaves its limits and still or even gas isn't touched.
+
+// Each block of 4 x 4 x 4 cells: the mass there should be of it (the gas before the advection,
+// less what dissipated), the mass there is, and its cells' room up and down.
+@compute @workgroup_size(4, 4, 4)
+fn tally(@builtin(global_invocation_id) block : vec3u) {
+    let dims = st.volume.dims;
+    let blocks = (dims + 3u) / 4u;
+    if (any(block >= blocks)) { return; }
+    let kept = exp(-st.volume.dissipation * st.dt);
+    var t = vec4f(0.0);
+    for (var n = 0u; n < 64u; n++) {
+        let q = block * 4u + vec3u(n & 3u, (n >> 2u) & 3u, n >> 4u);
+        if (any(q >= dims)) { continue; }
+        let after = textureLoad(scalarsIn, q, 0);
+        t += vec4f(textureLoad(auxIn, q, 0).x * kept, after.x, after.zw);
+    }
+    tallies[1u + (block.z * blocks.y + block.y) * blocks.x + block.x] = t;
+}
+
+var<workgroup> sums : array<vec4f, 256>;
+
+// The blocks' sum, and from it the share of its room every cell moves: up (x) or down (y).
+@compute @workgroup_size(256)
+fn settle(@builtin(local_invocation_index) i : u32) {
+    let blocks = (st.volume.dims + 3u) / 4u;
+    let count = blocks.x * blocks.y * blocks.z;
+    var sum = vec4f(0.0);
+    for (var k = i; k < count; k += 256u) { sum += tallies[1u + k]; }
+    sums[i] = sum;
+    workgroupBarrier();
+    if (i != 0u) { return; }
+    for (var k = 1u; k < 256u; k++) { sum += sums[k]; }
+    let missing = sum.x - sum.y;
+    tallies[0] = vec4f(saturate(vec2f(missing, -missing) / max(sum.zw, vec2f(1e-12))), 0.0, 0.0);
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn conserve(@builtin(global_invocation_id) gid : vec3u) {
+    if (!inGrid(gid)) { return; }
+    let s = textureLoad(scalarsIn, gid, 0);
+    let share = tallies[0].xy;
+    // a cell's part is often less than half the last digit of a 16-bit float, which rounding to
+    // the nearest would drop everywhere: it goes up or down by chance instead, up as often as
+    // the part is of a digit, and the sum comes out right
+    let density = bitcast<u32>(s.x + share.x * s.z - share.y * s.w) + (cellNoise(gid) >> 19u);
+    textureStore(vectorOut, gid, vec4f(bitcast<f32>(density & 0xffffe000u), s.y, 0.0, 0.0));
+}
+
+// A random number for a cell and a step (Jarzynski and Olano 2020, "Hash Functions for GPU
+// Rendering": pcg3d).
+fn cellNoise(gid: vec3u) -> u32 {
+    var v = (gid + vec3u(0u, 0u, bitcast<u32>(st.time))) * 1664525u + 1013904223u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v ^= v >> vec3u(16u);
+    v.x += v.y * v.z;
+    return v.x;
 }
 
 // ── forces ──
@@ -198,7 +287,7 @@ fn vorticity(@builtin(global_invocation_id) gid : vec3u) {
     let dy = (cellVelocity(q + vec3i(0, 1, 0)) - cellVelocity(q - vec3i(0, 1, 0))) / (2.0 * h.y);
     let dz = (cellVelocity(q + vec3i(0, 0, 1)) - cellVelocity(q - vec3i(0, 0, 1))) / (2.0 * h.z);
     let w = vec3f(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x);
-    textureStore(vectorOut, gid, vec4f(w, length(w)));
+    storeVector(gid, vec4f(w, length(w)));
 }
 
 fn vorticityAt(q: vec3i) -> vec4f {
@@ -293,7 +382,7 @@ fn forces(@builtin(global_invocation_id) gid : vec3u) {
         var v = vel[a] + st.dt * faceForce(a, q, faces[a]);
         vel[a] = mouseDrag(a, sourceVelocity(a, v, faces[a]), faces[a]);
     }
-    textureStore(vectorOut, gid, vec4f(vel, 0.0));
+    storeVector(gid, vec4f(vel, 0.0));
 }
 
 // ── the pressure projection ──
@@ -358,5 +447,5 @@ fn project(@builtin(global_invocation_id) gid : vec3u) {
     vel = select(vel, vec3f(0.0), q == vec3i(0));
     let speed = length(vel);
     if (speed > st.maxSpeed) { vel *= st.maxSpeed / speed; }
-    textureStore(vectorOut, gid, vec4f(vel, 0.0));
+    storeVector(gid, vec4f(vel, 0.0));
 }
