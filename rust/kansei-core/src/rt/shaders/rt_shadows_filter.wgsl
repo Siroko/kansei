@@ -85,17 +85,18 @@ fn temporal(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) gro
             let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
             ha += w * textureLoad(prevA, q, 0);
             hb += w * textureLoad(prevB, q, 0);
-            len += w * pg.w;
+            len += w * shGuideFrames(pg.w);
             wsum += w;
         }
     }
+    let several = sp.movingRays > 1u;
     var frames = 1.0;
+    var mixed = 1.0;
     var oa = a;
     var ob = b;
     if (wsum > 1e-3) {
         ha /= wsum;
         hb /= wsum;
-        let several = sp.movingRays > 1u;
         if (several) {
             // a shadow that moved: where the rays' mean over the 3 x 3 texels round this one is off
             // the history's over the same by more than chance (two of its standard errors), the
@@ -161,10 +162,18 @@ fn temporal(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) gro
         }
         let meanA = sumA / n;
         let meanB = select(b, sumB / n, sp.numLights > 4u);
+        if (shPacked()) {
+            // how mixed the rays round the texel are, of the light mixed the most: 0 where all agree
+            // (well inside a shadow, or out of any), whatever its own few rays could be by chance
+            let mixA = meanA * (1.0 - meanA);
+            let mixB = select(vec4f(0.0), meanB * (1.0 - meanB), sp.numLights > 4u);
+            mixed = saturate(4.0 * max(max(max(mixA.x, mixA.y), max(mixA.z, mixA.w)), max(max(mixB.x, mixB.y), max(mixB.z, mixB.w))));
+        }
         let spreadA = select(meanA * (1.0 - meanA), squareA / n - meanA * meanA, several);
         let spreadB = select(meanB * (1.0 - meanB), squareB / n - meanB * meanB, several && sp.numLights > 4u);
-        let boxA = sqrt(saturate(spreadA)) + 2.0 / n;
-        let boxB = sqrt(saturate(spreadB)) + 2.0 / n;
+        let missed = 2.0 / n * select(1.0, saturate(len / wsum / 8.0 - 1.0), several);
+        let boxA = sqrt(saturate(spreadA)) + missed;
+        let boxB = sqrt(saturate(spreadB)) + missed;
         let heldA = clamp(ha, meanA - boxA, meanA + boxA);
         let heldB = clamp(hb, meanB - boxB, meanB + boxB);
         let da = abs(heldA - ha);
@@ -180,7 +189,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) gro
     }
     textureStore(outA, t, oa);
     textureStore(outB, t, ob);
-    textureStore(outGuide, t, vec4f(g.xyz, frames));
+    textureStore(outGuide, t, vec4f(g.xyz, select(frames, shPackGuide(frames, mixed), shPacked())));
 }
 
 // ---- a-trous ----
@@ -195,9 +204,9 @@ fn shShort(frames: f32) -> f32 { return saturate(1.0 - (frames - 1.0) / 11.0); }
 
 // How far off (squared) a history of `frames` frames' rays may be whose mean is `v`. A short one's
 // few rays may all agree by chance: it is taken for half lit, the most they can be off.
-fn shMeanVariance(v: vec4f, frames: f32) -> vec4f {
+fn shMeanVariance(v: vec4f, frames: f32, mixed: f32) -> vec4f {
     let rays = f32(sp.movingRays) * clamp(frames, 1.0, 2.0 / sp.temporalAlpha - 1.0);
-    return max(v * (1.0 - v), vec4f(mix(0.02, 0.25, shShort(frames)))) / rays;
+    return max(v * (1.0 - v), vec4f(mix(0.02, 0.25, shShort(frames) * mixed))) / rays;
 }
 
 @compute @workgroup_size(8, 8)
@@ -207,23 +216,27 @@ fn atrous(@builtin(global_invocation_id) id: vec3u) {
     let g = textureLoad(guideTex, t, 0);
     let ca = textureLoad(inA, t, 0);
     let cb = textureLoad(inB, t, 0);
-    if (g.z <= 0.0) {
+    // (the light settled: nothing to smooth)
+    let settled = sp.settledFrames > 1u && shGuideMixed(g.w) == 0.0 && shGuideFrames(g.w) >= RT_SHADOW_SHORT && all(abs(ca - 0.5) > vec4f(0.495)) && all(abs(cb - 0.5) > vec4f(0.495));
+    if (g.z <= 0.0 || settled) {
         textureStore(filtA, t, ca);
         textureStore(filtB, t, cb);
         return;
     }
     let n = shDecodeNormal(g.xy);
+    let frames = shGuideFrames(g.w);
+    let mixed = shGuideMixed(g.w);
     // a long history needs less of the wavelet
-    var strength = clamp(1.5 - g.w / 12.0, 0.25, 1.0);
+    var strength = clamp(1.5 - frames / 12.0, 0.25, 1.0);
     // several rays: the wavelet evens out what chance explains, and leaves what is more than that,
     // the penumbra the rays found: a neighbour counts by how far off it is next to the deviation of
     // the difference of the two histories' means
     let several = sp.movingRays > 1u;
-    let varA = shMeanVariance(ca, g.w);
-    let varB = shMeanVariance(cb, g.w);
+    let varA = shMeanVariance(ca, frames, mixed);
+    let varB = shMeanVariance(cb, frames, mixed);
     if (several) {
         // the widest step: only the short histories
-        strength = select(1.0, shShort(g.w), sp.stepWidth >= 4u);
+        strength = select(1.0, shShort(frames) * mixed, sp.stepWidth >= 4u);
     }
     // the 3 x 3 B-spline: 1/2 at the centre, 1/4 each side, each way
     let kernel = array<f32, 2>(0.5, 0.25);
@@ -248,8 +261,8 @@ fn atrous(@builtin(global_invocation_id) id: vec3u) {
             var ea = vec4f(w);
             var eb = vec4f(w);
             if (several) {
-                ea *= exp(-abs(qa - ca) / (2.0 * sqrt(varA + shMeanVariance(qa, gq.w)) + 0.005));
-                eb *= exp(-abs(qb - cb) / (2.0 * sqrt(varB + shMeanVariance(qb, gq.w)) + 0.005));
+                ea *= exp(-abs(qa - ca) / (2.0 * sqrt(varA + shMeanVariance(qa, shGuideFrames(gq.w), shGuideMixed(gq.w))) + 0.005));
+                eb *= exp(-abs(qb - cb) / (2.0 * sqrt(varB + shMeanVariance(qb, shGuideFrames(gq.w), shGuideMixed(gq.w))) + 0.005));
             }
             sa += ea * qa;
             sb += eb * qb;

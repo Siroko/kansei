@@ -2,7 +2,7 @@
 // screen-space contact ray), toward this frame's point of the light's emitter. Writes 1 lit, 0
 // shadowed (1 where the light doesn't reach or there is no lit surface), and the guide. With
 // `movingRays` over 1, that many rays a light, and their mean, where the history is short or
-// partly lit.
+// partly lit; with `settledFrames` over 1, none on most frames where the light has settled.
 
 @group(0) @binding(2) var depthTex : texture_depth_2d;
 @group(0) @binding(3) var normalTex : texture_2d<f32>;
@@ -15,9 +15,6 @@
 @group(0) @binding(10) var prevGuide : texture_2d<f32>;
 @group(0) @binding(11) var prevA : texture_2d<f32>;
 @group(0) @binding(12) var prevB : texture_2d<f32>;
-
-// a history shorter than this many frames is short
-const RT_SHADOW_SHORT : f32 = 8.0;
 
 // Off a surface by a little of a cell (more far from the eye: the depth's precision).
 fn shBias(p: vec3f) -> f32 {
@@ -59,13 +56,16 @@ fn shContact(o: vec3f, d: vec3f, px: vec2u, sample: u32) -> f32 {
 // new to the view, or the shadows on it changed a few frames ago, or did a few texels away (an edge
 // that comes this way), and where the light was partly hidden (a penumbra: one ray a frame leaves
 // grain in a wide one), else one. By last frame's alone: were this frame's ray to choose, the
-// penumbrae would lean to what it found.
-struct ShRays { a: vec4u, b: vec4u };
+// penumbrae would lean to what it found. And none (`settledFrames`) where it is not the texel's turn
+// and all the rays round it and round those near it have agreed for a while, each light wholly lit or
+// wholly shadowed: `lit` holds what the light was.
+struct ShRays { a: vec4u, b: vec4u, litA: vec4f, litB: vec4f };
 
-fn shRays(px: vec2u, uv: vec2f, p: vec3f) -> ShRays {
-    let one = ShRays(vec4u(1u), vec4u(1u));
-    if (sp.movingRays <= 1u) { return one; }
-    let many = ShRays(vec4u(sp.movingRays), vec4u(sp.movingRays));
+fn shRays(px: vec2u, uv: vec2f, p: vec3f, turn: bool) -> ShRays {
+    let one = ShRays(vec4u(1u), vec4u(1u), vec4f(1.0), vec4f(1.0));
+    if (!shPacked()) { return one; }
+    let many = ShRays(vec4u(sp.movingRays), vec4u(sp.movingRays), vec4f(1.0), vec4f(1.0));
+    var settled = !turn;
     let clip = sp.prevViewProj * vec4f(p, 1.0);
     if ((sp.flags & RT_SHADOW_HISTORY) == 0u || clip.w <= 0.0) { return many; }
     var prevUv = vec2f(clip.x, -clip.y) / clip.w * 0.5 + 0.5;
@@ -84,11 +84,13 @@ fn shRays(px: vec2u, uv: vec2f, p: vec3f) -> ShRays {
         }
         let g = textureLoad(prevGuide, q, 0);
         if (k == 0 && (g.z <= 0.0 || abs(g.z - clip.w) > clip.w * 0.04)) { return many; }
-        if (g.z > 0.0 && g.w < RT_SHADOW_SHORT) { return many; }
+        if (g.z > 0.0 && shGuideFrames(g.w) < RT_SHADOW_SHORT) { return many; }
+        settled = settled && (g.z <= 0.0 || shGuideMixed(g.w) == 0.0);
     }
     let pa = textureLoad(prevA, c, 0);
     let pb = textureLoad(prevB, c, 0);
-    return ShRays(select(one.a, many.a, abs(pa - 0.5) < vec4f(0.49)), select(one.b, many.b, abs(pb - 0.5) < vec4f(0.49)));
+    let few = vec4u(select(1u, 0u, settled));
+    return ShRays(select(few, many.a, abs(pa - 0.5) < vec4f(0.49)), select(few, many.b, abs(pb - 0.5) < vec4f(0.49)), round(pa), round(pb));
 }
 
 // Light `k`'s ray number `sample` from `o` (on a surface facing `n`), toward a point of its emitter,
@@ -150,7 +152,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let n = normalize(textureLoad(normalTex, px, 0).xyz * 2.0 - 1.0);
     let o = p + n * shBias(p);
     let count = min(sp.numLights, RT_SHADOW_MAX_LIGHTS);
-    let several = shRays(px, uv, p);
+    // (whole blocks take their turn: the threads of a block trace together or not at all)
+    let block = t / 8u;
+    let several = shRays(px, uv, p, (block.x + 2u * block.y + sp.frame) % sp.settledFrames == 0u);
     for (var k = 0u; k < count; k++) {
         let light = shadowLights[k];
         let inc = shIncoming(light, p);
@@ -158,6 +162,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             continue;
         }
         let rays = select(several.a[k % 4u], several.b[k % 4u], k >= 4u);
+        if (rays == 0u) {
+            vis[k] = select(several.litA[k % 4u], several.litB[k % 4u], k >= 4u);
+            continue;
+        }
         var v = 0.0;
         for (var j = 0u; j < rays; j++) {
             v += shRay(k, inc.toLight, o, n, px, sp.frame * rays + j);
