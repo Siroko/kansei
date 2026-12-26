@@ -37,6 +37,9 @@
 //! - [`RtShadowsEffect`] lights the surfaces that ask for it (`RT_SHADOWS_GBUFFER_WGSL`) by the
 //!   sun and the spot lights with ray-traced shadows: any-hit shadow rays through the grid toward
 //!   a point of each emitter (soft penumbrae, sharp contacts), screen-space contact rays, denoised.
+//! - [`RtLocalLightsEffect`] lights the same surfaces by many small lamps (hundreds: bulbs,
+//!   glowing things): their light with nothing in the way summed exactly, the share of it that
+//!   arrives from a few shadow rays a texel toward lamps drawn by what they give there, denoised.
 //! - [`RtCausticsEffect`] adds what glass changes of that direct light (its shadow rays pass
 //!   through glass): photons from the sun and the spot lights through each glass caster, into a
 //!   tile of texels round it, the light it focuses less the light that passes straight through.
@@ -45,6 +48,7 @@ mod caustics;
 mod diffuse;
 mod effect;
 mod grid;
+mod local_lights;
 mod mesh;
 mod query;
 mod scene;
@@ -55,6 +59,7 @@ pub use caustics::{RtCausticReceivers, RtCausticsEffect, RtCausticsOptions, RtCa
 pub use diffuse::{RtDiffuseGiEffect, RtDiffuseGiOptions, RtGiDenoise, RtGiHitLighting, RtGiKernel, RtGiMode, RtGiResolution, RtGiShadows, RtGiStats, RtGiView};
 pub use effect::{RtGlass, RtReflectionStats, RtReflectionsEffect, RtReflectionsOptions, RtReflectionsView, RtTraceResolution};
 pub use grid::{RtBackend, RtGrid, RtGridBindings, RtGridHandle, RtGridOptions, RtGridStats, RtPlacement, RtSource, RtSurface, RT_MAX_CELLS, RT_TRIANGLE_BYTES};
+pub use local_lights::{RtGlassSphere, RtLocalLight, RtLocalLightsEffect, RtLocalLightsView, RT_LOCAL_TILE_LIGHTS};
 pub use mesh::{split_large_triangles, transform_box, RtGpuMesh, RtMesh};
 pub use scene::{RtInstance, RtScene};
 pub use scene_grid::{SceneRtGrid, SceneRtGridOptions, SceneRtGridStats};
@@ -323,6 +328,18 @@ mod tests {
                 crate::materials::GBUFFER_OUT_WGSL
             ),
         );
+    }
+
+    #[test]
+    fn shaders_validate_rt_local_lights() {
+        for backend in BACKENDS {
+            let trace = validate_for(backend, "local lights trace", &super::local_lights::trace_wgsl(backend));
+            for (name, size) in ["LocalParams", "LocalLight", "LocalSphere"].iter().zip(super::local_lights::gpu_sizes()) {
+                assert_eq!(struct_span(&trace, name), size, "{name}");
+            }
+        }
+        validate("local lights filter", &super::local_lights::filter_wgsl());
+        validate("local lights composite", &super::local_lights::composite_wgsl());
     }
 
     #[test]
