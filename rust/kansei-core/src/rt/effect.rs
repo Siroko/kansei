@@ -424,7 +424,8 @@ pub(crate) struct RtReflectParamsGpu {
     indirect_scale: f32,
     lamp_roughness: f32,
     rough_samples: u32,
-    _pad: [u32; 3],
+    beside: f32,
+    _pad: [u32; 2],
 }
 
 enum Source {
@@ -515,6 +516,12 @@ pub struct RtReflectionsEffect {
     /// Light the hits by the lit image where the camera sees the same point (sharp, with the
     /// direct light), the voxels elsewhere; off, always the voxels.
     pub screen_hits: bool,
+    /// With `screen_hits`, how far (metres) from a hit that something thin hides from the camera the
+    /// lit image of the same surface beside it stands in, before its own light is found: 1 by default,
+    /// for things a room's size. It is the light of another place: beside something thicker than
+    /// that light is even over (a glass ball on a floor of sun and shade), set it lower, or 0 for
+    /// none.
+    pub hidden_reach: f32,
     /// The hits the camera doesn't see (with `set_spot_lights`) get the voxels' indirect light too;
     /// off where the image shows no GI, so that what the mirror and the glass show matches it.
     pub hit_indirect: bool,
@@ -597,6 +604,7 @@ impl RtReflectionsEffect {
             heat_scale: 1.0,
             collect_stats: false,
             screen_hits: false,
+            hidden_reach: 1.0,
             hit_indirect: true,
             hit_indirect_scale: 1.0,
             lamp_roughness: 0.0,
@@ -998,7 +1006,8 @@ impl PostProcessingEffect for RtReflectionsEffect {
             indirect_scale: self.hit_indirect_scale.max(0.0),
             lamp_roughness: self.lamp_roughness.max(0.0),
             rough_samples: self.rough_samples.min(32),
-            _pad: [0; 3],
+            beside: self.hidden_reach.max(0.0),
+            _pad: [0; 2],
         };
         queue.write_buffer(&gpu.params, 0, bytemuck::bytes_of(&params));
         let current = (self.frame % 2) as usize;

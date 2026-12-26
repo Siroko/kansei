@@ -27,9 +27,9 @@ struct RtReflectParams {
     indirectScale : f32,      // scale of the voxels' irradiance at the hits the camera doesn't see
     lampRoughness : f32,      // surfaces rougher than this leave the lamps' glow out (0: none do)
     roughSamples : u32,       // traced pixels a rough surface's pixel gathers (0: the four nearest)
+    beside       : f32,       // how far from a hit something hides from the camera the lit image stands in (m)
     _pad0        : u32,
     _pad1        : u32,
-    _pad2        : u32,
 }
 
 const RT_REFLECT_ALPHA : u32 = 1u;
