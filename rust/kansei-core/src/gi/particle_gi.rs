@@ -140,9 +140,13 @@ impl ParticleGi {
     /// least half opaque, and the boxes), flooded every frame after the splat, for the particles'
     /// sun (`settings.cones.sdf_sun`): a sharper soft shadow than the sun cone. Give the
     /// particles' buffers again, as `use_sky_lighting` takes them. The field is `r32float`, which
-    /// needs the device's FLOAT32_FILTERABLE (Kansei's renderer requires it).
+    /// needs the device's FLOAT32_FILTERABLE (the renderer requires it by default).
     pub fn enable_sdf(&mut self, device: &wgpu::Device, positions: &wgpu::Buffer, velocities: Option<&wgpu::Buffer>, sky: &wgpu::Buffer) {
         if self.sdf.is_none() {
+            assert!(
+                device.features().contains(wgpu::Features::FLOAT32_FILTERABLE),
+                "ParticleGi::enable_sdf needs the device's FLOAT32_FILTERABLE (RendererConfig::require_float32_filterable)"
+            );
             let sdf = JumpFloodSdf::new(device, *self.volume.layout(), SdfSeeds::Opacity { radiance: self.volume.view(), threshold: 0.5 }, None);
             self.shading.set_sdf(Some(sdf.view()));
             self.sdf = Some(sdf);
