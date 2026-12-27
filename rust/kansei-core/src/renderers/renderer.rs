@@ -44,6 +44,27 @@ pub struct RendererConfig {
     pub present_mode: wgpu::PresentMode,
     /// Device limits to request (WebGPU's defaults unless raised).
     pub required_limits: RequiredLimits,
+    /// Require `FLOAT32_FILTERABLE` (linear sampling of r32float/rg32float/rgba32float textures,
+    /// which the voxel GI distance field needs). Initialization fails on adapters without it,
+    /// among them many phones' GPUs; pass `false` to run there without it. An adapter that has it
+    /// gives it either way. Default `true`, as the TypeScript renderer's `requireFloat32Filterable`.
+    pub require_float32_filterable: bool,
+}
+
+impl RendererConfig {
+    /// The features to ask of a device, of those its adapter `offers`.
+    ///
+    /// Optional ones are requested only where they are offered, so devices without them still
+    /// initialize. TIMESTAMP_QUERY lets apps time GPU passes (perf HUDs); the texture compression
+    /// features let KTX2 textures stay block-compressed on the GPU; EXPERIMENTAL_RAY_QUERY
+    /// (native: Vulkan, Metal, DX12 with DXC) lets the ray tracing grid trace in hardware
+    /// (`rt::RtBackend`).
+    fn features(&self, offers: wgpu::Features) -> wgpu::Features {
+        let float32 = wgpu::Features::FLOAT32_FILTERABLE;
+        let optional = float32 | wgpu::Features::TIMESTAMP_QUERY | crate::loaders::ktx2::CompressionSupport::FEATURES | wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+        let features = offers & optional;
+        if self.require_float32_filterable { features | float32 } else { features }
+    }
 }
 
 impl Default for RendererConfig {
@@ -56,6 +77,7 @@ impl Default for RendererConfig {
             clear_color: Vec4::new(0.0, 0.0, 0.0, 1.0),
             present_mode: wgpu::PresentMode::Fifo,
             required_limits: RequiredLimits::Default,
+            require_float32_filterable: true,
         }
     }
 }
@@ -462,15 +484,15 @@ impl Renderer {
     async fn request_device(&self, adapter: &wgpu::Adapter) -> (wgpu::Device, wgpu::Queue) {
         let info = adapter.get_info();
         log::info!("adapter: {} ({:?}, driver {} {})", info.name, info.backend, info.driver, info.driver_info);
-        // Optional features: requested only where the adapter offers them, so devices without
-        // them still initialize. TIMESTAMP_QUERY lets apps time GPU passes (perf HUDs); the
-        // texture compression features let KTX2 textures stay block-compressed on the GPU;
-        // EXPERIMENTAL_RAY_QUERY (native: Vulkan, Metal, DX12 with DXC) lets the ray tracing grid
-        // trace in hardware (`rt::RtBackend`).
-        let optional_features = adapter.features()
-            & (wgpu::Features::TIMESTAMP_QUERY | crate::loaders::ktx2::CompressionSupport::FEATURES | wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+        let required_features = self.config.features(adapter.features());
+        assert!(
+            adapter.features().contains(required_features),
+            "{} does not support FLOAT32_FILTERABLE; create the Renderer with `require_float32_filterable: false` to run without it \
+             (features that filter 32-bit float textures, such as the voxel GI distance field, will not work)",
+            info.name
+        );
         let mut required_limits = self.config.required_limits.resolve(&adapter.limits());
-        let experimental_features = if optional_features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+        let experimental_features = if required_features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
             // the acceleration structures' limits are 0 unless raised
             let a = adapter.limits();
             required_limits.max_blas_primitive_count = a.max_blas_primitive_count;
@@ -486,7 +508,7 @@ impl Renderer {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Kansei Device"),
-                required_features: wgpu::Features::FLOAT32_FILTERABLE | optional_features,
+                required_features,
                 required_limits,
                 experimental_features,
                 memory_hints: wgpu::MemoryHints::default(),
@@ -4431,6 +4453,19 @@ fn halton(mut index: u32, base: u32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn float32_filterable_is_required_unless_told_otherwise() {
+        use super::RendererConfig;
+        use wgpu::Features;
+        let (float32, timing) = (Features::FLOAT32_FILTERABLE, Features::TIMESTAMP_QUERY);
+        let required = RendererConfig::default();
+        assert_eq!(required.features(timing | float32), timing | float32);
+        assert_eq!(required.features(timing), timing | float32);
+        let optional = RendererConfig { require_float32_filterable: false, ..Default::default() };
+        assert_eq!(optional.features(timing | float32), timing | float32);
+        assert_eq!(optional.features(timing | Features::SHADER_F16), timing);
+    }
+
     #[test]
     fn halton_sequence() {
         assert_eq!(super::halton(1, 2), 0.5);
