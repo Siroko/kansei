@@ -148,9 +148,14 @@ impl SceneVoxelGi {
     /// layout): the static renderables' part floods again when they change, the dynamic ones'
     /// every frame they exist. It shadows the injection (`settings.sdf_shadows`), and
     /// `VoxelGIEffect::set_sdf` reads it for AO and a debug slice. About 12 bytes a voxel, 20
-    /// with dynamic renderables.
+    /// with dynamic renderables. Sampling it needs the device's `FLOAT32_FILTERABLE` (the renderer
+    /// requires it by default).
     pub fn enable_sdf(&mut self) {
         if self.sdf.is_none() {
+            assert!(
+                self.device.features().contains(wgpu::Features::FLOAT32_FILTERABLE),
+                "SceneVoxelGi::enable_sdf needs the device's FLOAT32_FILTERABLE (RendererConfig::require_float32_filterable)"
+            );
             self.sdf = Some(JumpFloodSdf::new(&self.device, *self.volume.layout(), SdfSeeds::Surfaces, Some(self.voxelizer.static_surfaces())));
             self.sdf_stale = true;
         }
